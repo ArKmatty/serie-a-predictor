@@ -1,5 +1,7 @@
 """The competitions the app covers, and each source's codes and team names."""
+from collections import defaultdict
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 
@@ -94,3 +96,34 @@ SERIE_A = LEAGUES[0]
 
 def find(slug: str) -> League:
     return next(x for x in LEAGUES if x.slug == slug)
+
+
+def learn(known, matches, results):
+    """{their name: football-data name} for teams not in `known`, such as newly promoted ones.
+
+    `matches` are (ISO date, home, away, home goals, away goals) from the other source. A name is accepted
+    only when date and score point to one team, against a known opponent or twice over.
+    """
+    ours = {t for r in results for t in (r["HomeTeam"], r["AwayTeam"])}
+    by_score = defaultdict(list)
+    for r in results:
+        by_score[r["date"], int(r["FTHG"]), int(r["FTAG"])].append((r["HomeTeam"], r["AwayTeam"]))
+    taken = set(known.values()) | {t for m in matches for t in m[1:3] if t in ours}
+    candidates, sure = defaultdict(list), set()
+    for day, home, away, home_goals, away_goals in matches:
+        same = by_score.get((date.fromisoformat(day[:10]), home_goals, away_goals), [])
+        for side, (name, other) in enumerate(((home, away), (away, home))):
+            if name in known or name in ours:
+                continue
+            opponent = known.get(other, other if other in ours else None)
+            found = {pair[side] for pair in same if opponent in (None, pair[1 - side])} - taken
+            if found:
+                candidates[name].append(found)
+                if opponent:
+                    sure.add(name)
+    out = {}
+    for name, sets in candidates.items():
+        both = set.intersection(*sets)
+        if len(both) == 1 and (name in sure or len(sets) > 1):
+            out[name] = both.pop()
+    return out

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from leagues import SERIE_A
+from leagues import SERIE_A, learn
 
 ROOT = Path(__file__).parent
 KEY_FILE = ROOT / "bsd_key.txt"
@@ -171,14 +171,24 @@ def due(entry, kickoff, now):
     return now - datetime.fromisoformat(entry["fetched"]) > timedelta(hours=6 if ahead <= timedelta(hours=24) else 12)
 
 
-def update_upcoming(league, season_id, wanted):
+def update_upcoming(league, season_id, wanted, results):
     """Lineups, absences, referee and odds for the (home, away) pairs in `wanted`. Returns the pairs not found."""
     saved = cache(league) / "upcoming.json"
     out = {k: v for k, v in read_json(saved, {}).items() if tuple(k.split("|")) in wanted}
     now = datetime.now(timezone.utc)
     try:
-        for e in events(league, season_id, status="notstarted") if wanted else []:
-            pair = league.team(e["home_team"]), league.team(e["away_team"])
+        listed = events(league, season_id, status="notstarted") if wanted else []
+        learned = read_json(cache(league) / "names.json", {})
+        names = {**league.bsd_names, **learned}
+        offered = {names.get(t, t) for e in listed for t in (e["home_team"], e["away_team"])}
+        if any(t not in offered for pair in wanted for t in pair):  # a team BSD spells its own way
+            finished = [(e["event_date"], e["home_team"], e["away_team"], e["home_score"], e["away_score"])
+                        for e in events(league, season_id, status="finished")]
+            learned.update(learn(names, finished, results))
+            names.update(learned)
+            write_json(cache(league) / "names.json", learned)
+        for e in listed:
+            pair = tuple(names.get(t, t) for t in (e["home_team"], e["away_team"]))
             if pair not in wanted:
                 continue
             key = "|".join(pair)
@@ -231,7 +241,7 @@ def on_pitch(xi, formation, confirmed):
     return lines
 
 
-def refresh(league, season, wanted, cap):
+def refresh(league, season, wanted, cap, results=()):
     """Returns (warning or '', matches downloaded). Saved data survives a failure."""
     if not KEY_FILE.exists():
         return "", 0
@@ -239,7 +249,7 @@ def refresh(league, season, wanted, cap):
     try:
         cache(league).mkdir(parents=True, exist_ok=True)
         seasons = {s["year"]: s["id"] for s in get(f"leagues/{league.bsd}/seasons/")["seasons"]}
-        unknown = update_upcoming(league, seasons[season], wanted)  # first: it matters more than history
+        unknown = update_upcoming(league, seasons[season], wanted, results)  # first: it matters more than history
         have, total = update_history(league, season, seasons, cap)
         warnings = [f"No player data found for {home} - {away}." for home, away in unknown]
         if have < total:
@@ -253,6 +263,11 @@ def refresh(league, season, wanted, cap):
 def load(league=SERIE_A):
     """(played matches oldest first, upcoming by 'Home|Away')."""
     matches = [m for f in sorted(cache(league).glob("matches_*.json")) for m in read_json(f, {}).values()]
+    names = read_json(cache(league) / "names.json", {})
+    for m in matches if names else []:  # saved before the name was learned
+        m["home"], m["away"] = names.get(m["home"], m["home"]), names.get(m["away"], m["away"])
+        for r in m["rows"]:
+            r["team"] = names.get(r["team"], r["team"])
     return sorted(matches, key=lambda m: m["date"]), read_json(cache(league) / "upcoming.json", {})
 
 

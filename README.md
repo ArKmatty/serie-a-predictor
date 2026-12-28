@@ -73,7 +73,8 @@ The five groups from lowest to highest predicted chance (7%, 11%, 13%, 16%, 21%)
 - **Card settings were chosen on Serie A** and are not tested on the other leagues.
 - **BSD is a small provider** that doesn't name its sources. Its figures matched ours closely, but player yellow cards were missing for Aug-Nov 2025 (filled from its match timelines).
 - **Card chances were never compared with bookmaker odds** for that market.
-- **Every August:** change `SEASON` in `app.py`, refresh once, then run `python app.py --test` and add any new team it names to both tables of its league in `leagues.py` (openfootball name and BSD name). A page works once its first round has been played.
+- **Nothing to edit each August.** The season switches once the new one's files are published. Promoted teams are matched across sources by date and score, so their matches appear after their first result or two.
+- **A broken league sends an email:** the public run publishes the others, then fails.
 - The script that chose the match model settings is not in this folder, so that tuning can't be rerun as is.
 
 ## Doubts

@@ -33,6 +33,7 @@ jobs:
           restore-keys: data-
       - run: python app.py --test
       - name: Build the page
+        id: build
         env:
           BSD_KEY: ${{ secrets.BSD_KEY }}
         run: |
@@ -43,3 +44,10 @@ jobs:
           path: site  # only the finished page, never the key or the data
       - id: deploy
         uses: actions/deploy-pages@v5
+      - name: Report a broken league  # after publishing, so the healthy ones still go out
+        if: steps.build.outputs.failed != ''
+        env:
+          FAILED: ${{ steps.build.outputs.failed }}
+        run: |
+          echo "Kept the last good page for: $FAILED"
+          exit 1
