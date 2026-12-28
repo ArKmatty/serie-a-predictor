@@ -6,10 +6,12 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import leagues
 import page
 import players
+from leagues import SERIE_A
 
-# Each August: change SEASON. `--test` then names any team missing from NAMES.
+# Each August: change SEASON. `--test` then names any team missing from leagues.py.
 SEASON = 2026  # year the season starts
 
 
@@ -18,24 +20,21 @@ def code(year):
     return f"{year % 100:02}{(year + 1) % 100:02}"
 
 
-RESULTS_URL = f"https://football-data.co.uk/mmz4281/{code(SEASON)}/I1.csv"
-FIXTURES_URL = f"https://raw.githubusercontent.com/openfootball/football.json/master/{SEASON}-{(SEASON + 1) % 100:02}/it.1.json"
+def results_url(league, year):
+    return f"https://football-data.co.uk/mmz4281/{code(year)}/{league.code}.csv"
+
+
+def fixtures_url(league):
+    return ("https://raw.githubusercontent.com/openfootball/football.json/master/"
+            f"{SEASON}-{(SEASON + 1) % 100:02}/{league.fixtures}.json")
+
+
 RESULTS_FILE, FIXTURES_FILE = f"results_{code(SEASON)}.csv", f"fixtures_{code(SEASON)}.json"
 PAST_SEASONS = [code(SEASON - 2), code(SEASON - 1)]  # oldest first; the last one tells who was just promoted
-PAST_URL = "https://football-data.co.uk/mmz4281/{}/I1.csv"
 ODDS_URL = "https://football-data.co.uk/fixtures.csv"  # only lists matches a few days ahead
 DATA = Path(__file__).parent / "data"
 PORT = int(os.environ.get("PORT", 8765))
 
-# fixtures name -> results name
-NAMES = {
-    "AC Milan": "Milan", "AC Monza": "Monza", "ACF Fiorentina": "Fiorentina", "AS Roma": "Roma",
-    "Atalanta BC": "Atalanta", "Bologna FC 1909": "Bologna", "Cagliari Calcio": "Cagliari",
-    "Como 1907": "Como", "FC Internazionale Milano": "Inter", "Frosinone Calcio": "Frosinone",
-    "Genoa CFC": "Genoa", "Juventus FC": "Juventus", "Parma Calcio 1913": "Parma", "SS Lazio": "Lazio",
-    "SSC Napoli": "Napoli", "Torino FC": "Torino", "US Lecce": "Lecce", "US Sassuolo Calcio": "Sassuolo",
-    "Udinese Calcio": "Udinese", "Venezia FC": "Venezia",
-}
 # label, home column, away column
 STATS = [("Goals", "FTHG", "FTAG"), ("xG", "HxG", "AxG"), ("Shots", "HS", "AS"),
          ("On target", "HST", "AST"), ("Corners", "HC", "AC"), ("Yellows", "HY", "AY")]
@@ -53,8 +52,8 @@ VALUE_STRENGTH = 0.3     # how much the market value of the two XIs moves expect
 FORECASTS = "forecasts.csv"
 
 
-def odds_warning(odds):
-    unknown = sorted({team for pair in odds for team in pair} - set(NAMES.values()))
+def odds_warning(odds, league):
+    unknown = sorted({team for pair in odds for team in pair} - set(league.names.values()))
     return f"Odds ignored for unrecognised team names: {', '.join(unknown)}." if unknown else ""
 
 
@@ -63,9 +62,13 @@ def parse_results(text, xg=True):
     rows = [r for r in csv.DictReader(io.StringIO(text.lstrip("\ufeff"))) if r.get("FTHG")]
     for r in rows:
         r["date"] = datetime.strptime(r["Date"], "%d/%m/%Y" if len(r["Date"]) == 10 else "%d/%m/%y").date()
-        for label, h, a in STATS:
-            if xg or label != "xG":
-                r[h], r[a] = float(r[h]), float(r[a])
+    stats = [(h, a) for label, h, a in STATS if label != "xG"]
+    rows = [r for r in rows if all(r[h] and r[a] for h, a in stats)]  # an awarded match has a score only
+    for r in rows:
+        for h, a in stats:
+            r[h], r[a] = float(r[h]), float(r[a])
+        if xg:
+            r["HxG"], r["AxG"] = (float(r[c]) if r.get(c) else None for c in ("HxG", "AxG"))
     if not rows:
         raise ValueError("no matches in results file")
     return sorted(rows, key=lambda r: r["date"])
@@ -85,22 +88,34 @@ def market(cells):
     return (result, goals[0]) if result and goals else None
 
 
-def parse_odds(text):
+def parse_odds(text, league):
     reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
     if "HomeTeam" not in (reader.fieldnames or []):
         raise ValueError("not an odds file")
-    return {(r["HomeTeam"], r["AwayTeam"]): market(r) for r in reader if r["Div"] == "I1" and market(r)}
+    return {(r["HomeTeam"], r["AwayTeam"]): market(r) for r in reader if r["Div"] == league.code and market(r)}
 
 
-def next_round(fixtures, results, today):
+def next_round(fixtures, results, today, league):
+    """Upcoming matches up to the end of the next round, plus rearranged ones that fall before it."""
     played = {(r["HomeTeam"], r["AwayTeam"]) for r in results}
-    upcoming = []
+    upcoming, rounds = [], defaultdict(list)
     for m in fixtures["matches"]:
-        home, away = NAMES[m["team1"]], NAMES[m["team2"]]  # unknown name must fail loudly
+        home, away = league.names[m["team1"]], league.names[m["team2"]]  # unknown name must fail loudly
+        rounds[m["round"]].append(date.fromisoformat(m["date"]))
         if m["date"] >= today.isoformat() and "score" not in m and (home, away) not in played:
             upcoming.append({**m, "home": home, "away": away})
     upcoming.sort(key=lambda m: m["date"])
-    return [m for m in upcoming if m["round"] == upcoming[0]["round"]] if upcoming else []
+
+    def near(m):
+        """Dates of this round's fixtures within 6 days of `m`."""
+        day = date.fromisoformat(m["date"])
+        return [d for d in rounds[m["round"]] if abs((d - day).days) <= 6]
+
+    main = next((m for m in upcoming if len(near(m)) >= 2), None)
+    if not main:
+        return [m for m in upcoming if m["round"] == upcoming[0]["round"]] if upcoming else []
+    last = max(near(main)).isoformat()
+    return [m for m in upcoming if m["date"] <= last]
 
 
 def weighted(history, day):
@@ -221,26 +236,37 @@ def averages(results, team, at_home):
     if not games:
         return None
     mine, theirs = (1, 2) if at_home else (2, 1)
-    return {s[0]: (sum(r[s[mine]] for r in games) / len(games),
-                   sum(r[s[theirs]] for r in games) / len(games)) for s in STATS}
+    out = {}
+    for s in STATS:
+        have = [r for r in games if r.get(s[mine]) is not None and r.get(s[theirs]) is not None]
+        if have:
+            out[s[0]] = (sum(r[s[mine]] for r in have) / len(have), sum(r[s[theirs]] for r in have) / len(have))
+    return out
 
 
-def load():
+def read(league, name):
+    return (league.folder(DATA) / name).read_text(encoding="utf-8")
+
+
+def load(league=SERIE_A):
     """(this season's matches, all matches with past seasons, last season's teams)."""
-    results = parse_results((DATA / RESULTS_FILE).read_text(encoding="utf-8"))
-    past = [parse_results((DATA / f"past_{y}.csv").read_text(encoding="utf-8"), xg=False) for y in PAST_SEASONS]
+    results = parse_results(read(league, RESULTS_FILE))
+    past = [parse_results(read(league, f"past_{y}.csv"), xg=False) for y in PAST_SEASONS]
     previous = {r["HomeTeam"] for r in past[-1]}
-    add_xg(past + [results], SEASON - 2)
+    add_xg(league, past + [results], SEASON - 2)
     return results, [r for season in past for r in season] + results, previous
 
 
-def player_data():
+def player_data(league=SERIE_A):
     """(played matches, upcoming by 'Home|Away'), empty without player data."""
-    return players.load() if players.KEY_FILE.exists() else ([], {})
+    # shortcut: only Serie A has player data until players.py takes a league
+    return players.load() if players.KEY_FILE.exists() and league is SERIE_A else ([], {})
 
 
-def add_xg(seasons, first_year):
-    totals = players.xg_totals(player_data()[0])
+def add_xg(league, seasons, first_year):
+    if not league.use_xg:
+        return
+    totals = players.xg_totals(player_data(league)[0])
     for year, rows in enumerate(seasons, first_year):
         for r in rows:
             xg = totals.get((year, r["HomeTeam"], r["AwayTeam"]))
@@ -248,20 +274,20 @@ def add_xg(seasons, first_year):
                 r["xg"] = xg
 
 
-def predictions(today):
+def predictions(league, today):
     """Everything the page and the forecast log need about the next round."""
-    results, history, previous = load()
-    fixtures = json.loads((DATA / FIXTURES_FILE).read_text(encoding="utf-8"))
+    results, history, previous = load(league)
+    fixtures = json.loads(read(league, FIXTURES_FILE))
     saved = DATA / "odds.csv"
-    odds = parse_odds(saved.read_text(encoding="utf-8")) if saved.exists() else {}
-    played, upcoming = player_data()
+    odds = parse_odds(saved.read_text(encoding="utf-8"), league) if saved.exists() else {}
+    played, upcoming = player_data(league)
     squads = players.Model(played, today) if played else None
     model = fit(history, today, previous)
     matches = []
-    for m in next_round(fixtures, results, today):
+    for m in next_round(fixtures, results, today, league):
         home, away = m["home"], m["away"]
         info = upcoming.get(f"{home}|{away}")
-        own = probabilities(*model_goals(model, squads, home, away, info))
+        own = probabilities(*model_goals(model, squads if league.use_value else None, home, away, info))
         quoted = odds.get((home, away))
         kickoff = datetime.fromisoformat(info["kickoff"]).astimezone() if info and info.get("kickoff") else None
         matches.append({
@@ -350,51 +376,70 @@ def score_log(results):
         f"{name:12}correct {hits / n:.0%}  log loss {loss / n:.3f}" for name, (hits, loss) in totals.items()])
 
 
-def render(today, warning=""):
+def render(league, today, warning=""):
     try:
-        matches, updated, odds = predictions(today)
-        warning = " ".join(filter(None, (warning, odds_warning(odds))))
+        matches, updated, odds = predictions(league, today)
+        warning = " ".join(filter(None, (warning, odds_warning(odds, league))))
         return page.page(matches, updated, warning)
     except Exception as e:  # show any data problem on the page
         return page.error(repr(e), warning)
 
 
+def download(url, path, check):
+    """Save `url` to `path` only if `check` accepts the text."""
+    with urllib.request.urlopen(url, timeout=30) as response:
+        text = response.read().decode("utf-8-sig", errors="replace")
+    check(text)
+    path.write_text(text, encoding="utf-8")
+
+
 def refresh():
-    """Download the files. A bad or failed download keeps the saved copy. Returns a warning or ''."""
+    """Download the files. A bad or failed download keeps the saved copy. Returns {league slug: warning or ''}."""
     DATA.mkdir(exist_ok=True)
-    wanted = [(RESULTS_URL, RESULTS_FILE, parse_results),
-              (FIXTURES_URL, FIXTURES_FILE, lambda t: json.loads(t)["matches"][0]),
-              (ODDS_URL, "odds.csv", parse_odds)]
-    wanted += [(PAST_URL.format(y), f"past_{y}.csv", lambda t: parse_results(t, xg=False))
-               for y in PAST_SEASONS if not (DATA / f"past_{y}.csv").exists()]
-    problems = []
-    for url, name, check in wanted:
+    shared = []
+    try:
+        download(ODDS_URL, DATA / "odds.csv", lambda t: parse_odds(t, SERIE_A))
+    except Exception as e:
+        shared = [f"odds.csv: {e}"]
+    out = {}
+    for league in leagues.LEAGUES:
+        problems, warnings = list(shared), []
         try:
-            with urllib.request.urlopen(url, timeout=30) as response:
-                text = response.read().decode("utf-8-sig", errors="replace")
-            check(text)
-            (DATA / name).write_text(text, encoding="utf-8")
-        except Exception as e:
-            problems.append(f"{name}: {e}")
-    warnings = ["Refresh failed for some files, showing saved data. " + "; ".join(problems)] if problems else []
-    try:
-        results, _, _ = load()
-        fixtures = json.loads((DATA / FIXTURES_FILE).read_text(encoding="utf-8"))
-        wanted = {(m["home"], m["away"]) for m in next_round(fixtures, results, date.today())}
-        warnings.append(players.refresh(SEASON, wanted))
-    except Exception as e:
-        warnings.append(f"Player data not refreshed: {e}")
-    try:
-        record(predictions(date.today())[0])
-    except Exception as e:
-        warnings.append(f"Forecasts not saved: {e}")
-    return " ".join(filter(None, warnings))
+            folder = league.folder(DATA)
+            folder.mkdir(exist_ok=True)
+            wanted = [(results_url(league, SEASON), RESULTS_FILE, parse_results),
+                      (fixtures_url(league), FIXTURES_FILE, lambda t: json.loads(t)["matches"][0])]
+            wanted += [(results_url(league, year), f"past_{code(year)}.csv", lambda t: parse_results(t, xg=False))
+                       for year in (SEASON - 2, SEASON - 1) if not (folder / f"past_{code(year)}.csv").exists()]
+            for url, name, check in wanted:
+                try:
+                    download(url, folder / name, check)
+                except Exception as e:
+                    problems.append(f"{name}: {e}")
+            if league is SERIE_A:
+                try:
+                    results = load(league)[0]
+                    fixtures = json.loads(read(league, FIXTURES_FILE))
+                    pairs = {(m["home"], m["away"]) for m in next_round(fixtures, results, date.today(), league)}
+                    warnings.append(players.refresh(SEASON, pairs))
+                except Exception as e:
+                    warnings.append(f"Player data not refreshed: {e}")
+                try:
+                    record(predictions(league, date.today())[0])
+                except Exception as e:
+                    warnings.append(f"Forecasts not saved: {e}")
+        except Exception as e:  # one league's trouble must not stop the others
+            warnings.append(f"Refresh failed: {e}")
+        if problems:
+            warnings.insert(0, "Refresh failed for some files, showing saved data. " + "; ".join(problems))
+        out[league.slug] = " ".join(filter(None, warnings))
+    return out
 
 
 def build_site(warning):
     """Write the public page. Any data problem raises, so the page already online stays."""
-    matches, updated, odds = predictions(date.today())
-    warning = " ".join(filter(None, (warning, odds_warning(odds))))
+    matches, updated, odds = predictions(SERIE_A, date.today())
+    warning = " ".join(filter(None, (warning, odds_warning(odds, SERIE_A))))
     site = Path(__file__).parent / "site"
     site.mkdir(exist_ok=True)
     (site / "index.html").write_text(page.page(matches, updated, warning, datetime.now()), encoding="utf-8")
@@ -406,7 +451,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/":
             return self.send_error(404)
-        body = render(date.today(), Handler.warning).encode()
+        body = render(SERIE_A, date.today(), Handler.warning).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -416,7 +461,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/refresh":
             return self.send_error(404)
-        Handler.warning = refresh()
+        Handler.warning = refresh()[SERIE_A.slug]
         self.send_response(303)
         self.send_header("Location", "/")
         self.end_headers()
@@ -451,19 +496,16 @@ def backtest(results, history, previous, warmup=50, played=()):
         print(f"{name:12}{hits / n:8.0%}{brier / n:8.3f}{loss / n:10.3f}{over / n:10.0%}")
 
 
-def backtest_past():
+def backtest_past(league):
     """The two seasons before this one, which were not used to choose the model settings."""
     seasons = []
     for year in range(SEASON - 4, SEASON):
-        saved = DATA / f"past_{code(year)}.csv"
+        saved = league.folder(DATA) / f"past_{code(year)}.csv"
         if not saved.exists():
-            with urllib.request.urlopen(PAST_URL.format(code(year)), timeout=30) as response:
-                text = response.read().decode("utf-8-sig", errors="replace")
-            parse_results(text, xg=False)
-            saved.write_text(text, encoding="utf-8")
+            download(results_url(league, year), saved, lambda t: parse_results(t, xg=False))
         seasons.append(parse_results(saved.read_text(encoding="utf-8"), xg=False))
-    add_xg(seasons, SEASON - 4)
-    played = player_data()[0]
+    add_xg(league, seasons, SEASON - 4)
+    played = player_data(league)[0] if league.use_value else []
     for i in (2, 3):
         print(f"\nSeason {code(SEASON - 4 + i)}")
         # warmup=0: history comes from the seasons before
@@ -488,16 +530,40 @@ def self_test():
     fixtures = {"matches": [
         {"round": "Matchday 3", "date": "2027-01-03", "team1": "AC Monza", "team2": "AS Roma"},
         {"round": "Matchday 4", "date": "2027-01-06", "team1": "AS Roma", "team2": "AC Monza"}]}
-    upcoming = next_round(fixtures, results, today)
+    upcoming = next_round(fixtures, results, today, leagues.SERIE_A)
     assert [m["home"] for m in upcoming] == ["Monza"]
-    parsed = parse_odds("Div,HomeTeam,AwayTeam,AvgH,AvgD,AvgA,Avg>2.5,Avg<2.5\nI1,Monza,Roma,5,4,1.6,1.8,2\n")
+    parsed = parse_odds("Div,HomeTeam,AwayTeam,AvgH,AvgD,AvgA,Avg>2.5,Avg<2.5\nI1,Monza,Roma,5,4,1.6,1.8,2\n", leagues.SERIE_A)
     assert ("Monza", "Roma") in parsed
-    saved = DATA / FIXTURES_FILE
-    if saved.exists():
-        for m in json.loads(saved.read_text(encoding="utf-8"))["matches"]:
-            assert m["team1"] in NAMES and m["team2"] in NAMES
+    for league in leagues.LEAGUES:
+        saved = league.folder(DATA) / FIXTURES_FILE
+        if saved.exists():
+            for m in json.loads(saved.read_text(encoding="utf-8"))["matches"]:
+                assert m["team1"] in league.names and m["team2"] in league.names, (league.slug, m["team1"], m["team2"])
     assert code(2026) == "2627" and code(2099) == "9900"
-    assert "Romaa" in odds_warning({("Monza", "Romaa"): None}) and not odds_warning({("Monza", "Roma"): None})
+    assert "Romaa" in odds_warning({("Monza", "Romaa"): None}, leagues.SERIE_A)
+    assert not odds_warning({("Monza", "Roma"): None}, leagues.SERIE_A)
+    england = leagues.find("premier-league")
+    assert england.folder(Path("d")) == Path("d/premier-league") and leagues.SERIE_A.folder(Path("d")) == Path("d")
+    assert england.team("Wolverhampton") == "Wolves" and england.team("Arsenal") == "Arsenal"
+    assert results_url(england, 2026).endswith("/2627/E0.csv") and fixtures_url(england).endswith("/2026-27/en.1.json")
+
+    # an awarded match has a score but no shots: skipped. A blank xG alone keeps the match.
+    awarded = "I1,02/09/2026,Roma,Monza,0,2" + "," * 10
+    no_xg = "I1,03/09/2026,Roma,Inter,1,1,,,9,9,3,3,5,5,2,2"
+    kept = parse_results(f"{head}\n{win}\n{awarded}\n{no_xg}\n")
+    assert [r["HomeTeam"] for r in kept] == ["Inter", "Roma"] and "xG" not in averages(kept, "Roma", True)
+
+    # a rearranged match does not hide the round; the last match of a round still stands alone
+    def fixture(n, day, home, away, **more):
+        return {"round": f"Matchday {n}", "date": day, "team1": home, "team2": away, **more}
+    moved = {"matches": [fixture(3, "2026-09-12", "AS Roma", "Torino FC"), fixture(3, "2026-12-30", "AC Monza", "AS Roma"),
+                         fixture(18, "2027-01-02", "Como 1907", "US Lecce"), fixture(18, "2027-01-03", "SS Lazio", "Genoa CFC"),
+                         fixture(18, "2027-03-10", "Udinese Calcio", "Parma Calcio 1913")]}
+    assert [m["home"] for m in next_round(moved, [], today, leagues.SERIE_A)] == ["Monza", "Como", "Lazio"]
+    monday = {"matches": [fixture(17, "2026-12-27", "SS Lazio", "Genoa CFC", score={}), fixture(17, "2026-12-28", "AS Roma", "AC Monza"),
+                          fixture(18, "2027-01-02", "Como 1907", "US Lecce"), fixture(18, "2027-01-02", "Torino FC", "Venezia FC")]}
+    assert [m["home"] for m in next_round(monday, [], today, leagues.SERIE_A)] == ["Roma"]
+
     played = [{"date": "2026-09-01", "home": "Inter", "away": "Monza", "referee": 1, "rows": [
         {"id": i, "team": "Inter", "start": True, "min": 90, "shots": i, "on": 0, "fouls": 3 * i, "yellow": i}
         for i in (0, 1)]}] * 3
@@ -560,21 +626,24 @@ if __name__ == "__main__":
     if "--test" in sys.argv:
         self_test()
     elif "--record" in sys.argv:  # refresh and save forecasts without opening the page
-        outcome = f"{datetime.now():%Y-%m-%d %H:%M} {refresh() or 'Forecasts saved.'}"
+        outcome = f"{datetime.now():%Y-%m-%d %H:%M} {refresh()[SERIE_A.slug] or 'Forecasts saved.'}"
         with (DATA / "record.log").open("a", encoding="utf-8") as log:
             log.write(outcome + "\n")
         print(outcome)
     elif "--site" in sys.argv:  # used by .github/workflows/page.yml
-        problem = refresh()
+        problem = refresh()[SERIE_A.slug]
         print(problem or "Data refreshed.")
         build_site(problem)
     elif "--score" in sys.argv:
         print(score_log(load()[0]))
     elif "--backtest" in sys.argv:
-        print(refresh())
-        backtest(*load())
-        backtest_past()
+        slug = next((a for a in sys.argv[1:] if not a.startswith("-")), SERIE_A.slug)
+        league = leagues.find(slug)
+        print(refresh()[slug] or "Data refreshed.")
+        results, history, previous = load(league)
+        backtest(results, history, previous, played=player_data(league)[0] if league.use_value else ())
+        backtest_past(league)
     else:
-        Handler.warning = refresh()
+        Handler.warning = refresh()[SERIE_A.slug]
         print(f"Open http://127.0.0.1:{PORT}  (Ctrl+C to stop)")
         HTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

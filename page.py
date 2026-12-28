@@ -129,10 +129,11 @@ def lineups(m):
 
 def averages(m):
     home, away = m["averages"]
-    if not (home and away):
+    shared = [k for k in home if k in away] if home and away else []
+    if not shared:
         return ""
     rows = "".join(f"<tr><td class=left>{k}</td><td>{home[k][0]:.1f}</td><td>{home[k][1]:.1f}</td>"
-                   f"<td>{away[k][0]:.1f}</td><td>{away[k][1]:.1f}</td></tr>" for k in home)
+                   f"<td>{away[k][0]:.1f}</td><td>{away[k][1]:.1f}</td></tr>" for k in shared)
     return (f"<details><summary>Team averages this season</summary><table><tr><td></td>"
             f"<th colspan=2>{escape(m['home'])} at home</th><th colspan=2>{escape(m['away'])} away</th></tr>"
             f"<tr><td></td>{'<th>for</th><th>against</th>' * 2}</tr>{rows}</table></details>")

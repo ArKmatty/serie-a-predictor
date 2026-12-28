@@ -8,12 +8,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
+from leagues import SERIE_A
+
 ROOT = Path(__file__).parent
 CACHE = ROOT / "data" / "bsd"
 KEY_FILE = ROOT / "bsd_key.txt"
 API = "https://sports.bzzoiro.com/api/v2/"
 LEAGUE = 4  # Serie A
-TEAM_NAMES = {"Hellas Verona": "Verona", "AC Milan": "Milan", "AS Roma": "Roma", "SSC Napoli": "Napoli"}  # BSD -> results name
 
 # card model settings, chosen on Aug 2025 - mid Jan 2026 (tools/tune_cards.py)
 SETTINGS = {"half_life": 800, "prior_90s": 35, "foul_prior_90s": 2, "foul_share": 0.6,
@@ -37,8 +38,7 @@ def events(season_id, **filters):
     return found
 
 
-def team(name):
-    return TEAM_NAMES.get(name, name)
+team = SERIE_A.team
 
 
 def match_record(event):
