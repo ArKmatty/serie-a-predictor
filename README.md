@@ -1,9 +1,11 @@
 # Serie A predictor
 
-Local app for personal use. It shows probabilities for the next round of Serie A. Status as of 28 December 2026.
+Local app for personal use. It shows probabilities for the next round of Serie A, the Premier League, La Liga, the Bundesliga and Ligue 1, one page each. Status as of 28 December 2026.
 
 ## Use
 Needs Python 3, nothing to install. For player stats, put a free API key from sports.bzzoiro.com in `bsd_key.txt` in this folder (don't share that file). Without it the app works, minus players. The first download takes a few minutes.
+
+**Player history arrives over about 3 days.** BSD allows 7,500 requests a day, shared by this PC and the public page. Each refresh downloads at most 300 past matches, and none once 2,500 or fewer requests are left, so upcoming matches always get through. Until a league's history is in, its page shows lineups with "–" instead of player figures and says how many matches are still missing.
 
 ```powershell
 python app.py
@@ -11,7 +13,7 @@ python app.py
 Open http://127.0.0.1:8765. **Refresh data** downloads the latest files (also done at startup).
 
 - `python app.py --test`: self-check
-- `python app.py --backtest`: match prediction accuracy on this season and the two before
+- `python app.py --backtest [league]`: match prediction accuracy on this season and the two before (`serie-a` by default, or `premier-league`, `la-liga`, `bundesliga`, `ligue-1`)
 - `python tools/tune_cards.py`: card model tuning and test
 - `python app.py --record`: refresh and save forecasts without opening the page
 - `python app.py --score`: how saved forecasts did against the odds
@@ -20,7 +22,7 @@ Open http://127.0.0.1:8765. **Refresh data** downloads the latest files (also do
 The Windows task **SerieA forecasts** runs `app.py --record` every day at 11:00 (or when the PC is next on) and writes the outcome to `data/record.log`. If you move the folder, the task stops working. To remove it, in PowerShell: `Unregister-ScheduledTask -TaskName 'SerieA forecasts'`
 
 ## Public page
-GitHub Actions (`.github/workflows/page.yml`) rebuilds a copy of the page on a schedule and publishes it with GitHub Pages. The BSD key is the repository secret `BSD_KEY`. If a run fails, the last good page stays online. GitHub pauses the schedule after 60 days without a commit: turn it back on in the Actions tab.
+GitHub Actions (`.github/workflows/page.yml`) rebuilds a copy of the page on a schedule and publishes it with GitHub Pages. The BSD key is the repository secret `BSD_KEY`. A league that fails keeps its last good page; if all fail, nothing new is published. GitHub pauses the schedule after 60 days without a commit: turn it back on in the Actions tab.
 
 - `python app.py --site`: build the same page into `site/`
 
@@ -28,8 +30,9 @@ GitHub Actions (`.github/workflows/page.yml`) rebuilds a copy of the page on a s
 The next round as a pools slip: one row per match, by day and kick-off time, with 1 / X / 2, over 2.5 and both teams score in percent. Open a match for likely scores, corners, yellow cards, both lineups on a pitch in formation (shots and card chance under each name, three biggest card risks marked; sides are approximate until lineups are confirmed), absences, and team averages.
 
 ## Where the numbers come from
-- **Bookmaker odds** (average), when published.
-- **Otherwise my model:** goals, shots on target and xG since 2024-25, adjusted for opponent strength, recent matches counting more, then tilted by the market value of each side's likely XI.
+- **Bookmaker odds** (football-data average), when published.
+- **Before that, early odds from BSD,** which can still move. The first ones seen are saved, to compare with the model later. Their accuracy is not measured.
+- **Otherwise my model:** goals, shots on target and xG since 2024-25, adjusted for opponent strength, recent matches counting more, then tilted by the market value of each side's likely XI. xG and the value tilt are used for Serie A only for now; each league learns from its own matches.
 - **Corners and cards:** weighted team totals, pulled towards the league average.
 
 | Source | Used for |
@@ -39,7 +42,7 @@ The next round as a pools slip: one row per match, by day and kick-off time, wit
 | BSD, sports.bzzoiro.com | players, lineups, injuries, referees |
 
 ## Accuracy
-`python app.py --backtest`, run 28 December 2026. Each match is predicted from earlier days only.
+Serie A: `python app.py --backtest`, run 28 December 2026. Each match is predicted from earlier days only.
 
 | | Matches | Model | Bookmakers |
 |---|---|---|---|
@@ -51,6 +54,8 @@ The next round as a pools slip: one row per match, by day and kick-off time, wit
 | Log loss, 2024-25 | 380 | 0.949 | 0.952 |
 
 **Read with care:** the strength of the lineup-value tilt was chosen on these same seasons, so they flatter the model. The fair test is `--score`: forecasts saved before kick-off. Each run or refresh saves them to `data/forecasts.csv`; matches you never open the app before are not recorded.
+
+Other leagues, without xG and value, seasons 2024-25 and 2025-26 together: the model's log loss is above the bookmakers' by 0.005 (Premier League), 0.021 (La Liga), 0.027 (Bundesliga) and 0.023 (Ligue 1). Serie A's own gap without them is 0.021.
 
 ### Yellow card chance
 Based on the player's cards and fouls since 2024-25, the referee and the opponent. Settings chosen on Aug 2025 to mid Jan 2026, then tested on 7,524 later starts:
@@ -64,10 +69,11 @@ Based on the player's cards and fouls since 2024-25, the referee and the opponen
 The five groups from lowest to highest predicted chance (7%, 11%, 13%, 16%, 21%) were booked 6%, 10%, 12%, 14% and 20% of the time. Of the three biggest risks per match, 18% were booked: **most "card risks" still don't get a card.**
 
 ## Open points
-- **Odds have not been seen working on real Serie A data.** The source listed no Serie A matches on 28 December; only a made-up example was tested. Check around 31 December.
+- **football-data odds have not been seen working on real Serie A data.** The source listed no Serie A matches on 28 December; only a made-up example was tested. Check around 31 December.
+- **Card settings were chosen on Serie A** and are not tested on the other leagues.
 - **BSD is a small provider** that doesn't name its sources. Its figures matched ours closely, but player yellow cards were missing for Aug-Nov 2025 (filled from its match timelines).
 - **Card chances were never compared with bookmaker odds** for that market.
-- **Every August:** change `SEASON` in `app.py`, then run `python app.py --test` and add any new team it names to `NAMES`. The page works once the first round has been played.
+- **Every August:** change `SEASON` in `app.py`, refresh once, then run `python app.py --test` and add any new team it names to both tables of its league in `leagues.py` (openfootball name and BSD name). A page works once its first round has been played.
 - The script that chose the match model settings is not in this folder, so that tuning can't be rerun as is.
 
 ## Doubts

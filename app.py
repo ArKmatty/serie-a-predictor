@@ -33,6 +33,7 @@ RESULTS_FILE, FIXTURES_FILE = f"results_{code(SEASON)}.csv", f"fixtures_{code(SE
 PAST_SEASONS = [code(SEASON - 2), code(SEASON - 1)]  # oldest first; the last one tells who was just promoted
 ODDS_URL = "https://football-data.co.uk/fixtures.csv"  # only lists matches a few days ahead
 DATA = Path(__file__).parent / "data"
+SITE = Path(__file__).parent / "site"
 PORT = int(os.environ.get("PORT", 8765))
 
 # label, home column, away column
@@ -470,13 +471,28 @@ def summary(warnings):
     return " ".join(f"{leagues.find(slug).title}: {w}" for slug, w in warnings.items() if w)
 
 
-def build_site(warning):
-    """Write the public page. Any data problem raises, so the page already online stays."""
-    matches, updated, odds = predictions(SERIE_A, date.today())
-    warning = " ".join(filter(None, (warning, odds_warning(odds, SERIE_A))))
-    site = Path(__file__).parent / "site"
-    site.mkdir(exist_ok=True)
-    (site / "index.html").write_text(page.page(SERIE_A, matches, updated, warning, datetime.now()), encoding="utf-8")
+def build_site(warnings):
+    """Write the public pages. A league that fails keeps its last good page. Returns the failed titles."""
+    pages = DATA / "pages"
+    pages.mkdir(parents=True, exist_ok=True)
+    failed = []
+    for league in leagues.LEAGUES:
+        kept, warning = pages / f"{league.slug}.html", warnings.get(league.slug, "")
+        try:
+            matches, updated, odds = predictions(league, date.today())
+            warning = " ".join(filter(None, (warning, odds_warning(odds, league))))
+            text = page.page(league, matches, updated, warning, datetime.now())
+            kept.write_text(text, encoding="utf-8")
+        except Exception as e:
+            failed.append(league.title)
+            text = (kept.read_text(encoding="utf-8") if kept.exists()
+                    else page.error(league, repr(e), warning, datetime.now()))
+        folder = league.folder(SITE)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "index.html").write_text(text, encoding="utf-8")
+    if len(failed) == len(leagues.LEAGUES):
+        raise RuntimeError("every league failed, so the pages online stay")
+    return failed
 
 
 HOMES = {"/" if x is SERIE_A else f"/{x.slug}/": x for x in leagues.LEAGUES}
@@ -588,6 +604,43 @@ def check_cut_download():
             players.get, players.ROOT, players.KEY_FILE = real
 
 
+def check_site():
+    """A league that fails keeps its last good page; only all of them failing stops the publish."""
+    global DATA, SITE, predictions
+    real = DATA, SITE, predictions
+    broken = set()
+
+    def stub(league, today):
+        if league.slug in broken:
+            raise KeyError("New Town FC")
+        return [], today, {}
+
+    def built(slug):
+        return (leagues.find(slug).folder(SITE) / "index.html").read_text(encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            DATA, SITE, predictions = Path(folder) / "data", Path(folder) / "site", stub
+            DATA.mkdir()
+            assert build_site({}) == [] and all(built(x.slug) for x in leagues.LEAGUES)
+            good = built("la-liga")
+            broken = {"la-liga"}
+            assert build_site({"serie-a": "A warning."}) == ["La Liga"]
+            assert built("la-liga") == good and "A warning." in built("serie-a")
+            (DATA / "pages" / "la-liga.html").unlink()
+            build_site({})
+            error = built("la-liga")
+            assert "New Town FC" in error and "href='../bundesliga/'" in error and "Refresh data" not in error
+            broken = {x.slug for x in leagues.LEAGUES}
+            try:
+                build_site({})
+                raise AssertionError("published with every league failing")
+            except RuntimeError:
+                pass
+        finally:
+            DATA, SITE, predictions = real
+
+
 def self_test():
     global DATA
     p = probabilities(2.0, 0.8)
@@ -676,6 +729,7 @@ def self_test():
     assert not players.due(seen(5), noon + hours(20), noon) and players.due(seen(7), noon + hours(20), noon)
     assert not players.due(seen(11), noon + hours(90), noon) and players.due(seen(13), noon + hours(90), noon)
     check_cut_download()
+    check_site()
 
     quote = {"home_win": 2.0, "draw": 4.0, "away_win": 4.0, "over_25_goals": 2.0, "under_25_goals": 2.0}
     assert early_market({"odds": quote}) == ([0.5, 0.25, 0.25], 0.5)
@@ -757,7 +811,9 @@ if __name__ == "__main__":
     elif "--site" in sys.argv:  # used by .github/workflows/page.yml
         warnings = refresh()
         print(summary(warnings) or "Data refreshed.")
-        build_site(warnings[SERIE_A.slug])
+        failed = build_site(warnings)
+        if failed:
+            print(f"Kept the last good page for: {', '.join(failed)}.")
     elif "--score" in sys.argv:
         print(score_log({l.slug: load(l)[0] for l in leagues.LEAGUES if (l.folder(DATA) / RESULTS_FILE).exists()}))
     elif "--backtest" in sys.argv:
