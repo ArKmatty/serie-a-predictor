@@ -78,13 +78,21 @@ def implied(cells, names):
     """Bookmaker odds as probabilities with the margin removed, or None if missing."""
     try:
         inverse = [1 / float(cells[n]) for n in names]
-    except (KeyError, ValueError, ZeroDivisionError):
+    except (KeyError, ValueError, TypeError, ZeroDivisionError):
         return None
     return [x / sum(inverse) for x in inverse]
 
 
 def market(cells):
     result, goals = implied(cells, ("AvgH", "AvgD", "AvgA")), implied(cells, ("Avg>2.5", "Avg<2.5"))
+    return (result, goals[0]) if result and goals else None
+
+
+def early_market(info):
+    """BSD's odds for an upcoming match, shaped like market(), or None."""
+    odds = (info or {}).get("odds") or {}
+    result = implied(odds, ("home_win", "draw", "away_win"))
+    goals = implied(odds, ("over_25_goals", "under_25_goals"))
     return (result, goals[0]) if result and goals else None
 
 
@@ -287,12 +295,14 @@ def predictions(league, today):
         home, away = m["home"], m["away"]
         info = upcoming.get(f"{home}|{away}")
         own = probabilities(*model_goals(model, squads if league.use_value else None, home, away, info))
-        quoted = odds.get((home, away))
+        quoted, early = odds.get((home, away)), early_market(info)
+        used = quoted or early
         kickoff = datetime.fromisoformat(info["kickoff"]).astimezone() if info and info.get("kickoff") else None
         matches.append({
             "round": m["round"], "home": home, "away": away, "kickoff": kickoff,
             "date": kickoff.date() if kickoff else date.fromisoformat(m["date"]),
-            "own": own, "odds": quoted, "shown": from_market(*quoted) if quoted else own,
+            "own": own, "odds": quoted, "early": early, "shown": from_market(*used) if used else own,
+            "odds_source": "average" if quoted else "early" if early else None,
             "corners": expected_count(history, today, home, away, "HC", "AC"),
             "yellows": expected_count(history, today, home, away, "HY", "AY"),
             "averages": (averages(results, home, True), averages(results, away, False)),
@@ -321,32 +331,42 @@ def squad_table(model, info, home, away):
     return {**sides, "confirmed": info["status"] == "confirmed", "referee": info["referee_name"]}
 
 
-LOG_FIELDS = ["kickoff", "home", "away", "updated", "home_p", "draw_p", "away_p", "over_p",
-              "odds_home", "odds_draw", "odds_away", "odds_over"]
+LOG_FIELDS = ["league", "kickoff", "home", "away", "updated", "home_p", "draw_p", "away_p", "over_p",
+              "odds_home", "odds_draw", "odds_away", "odds_over",  # football-data only
+              "early_home", "early_draw", "early_away", "early_over"]  # first BSD odds seen
 
 
 def read_log():
+    """{(league slug, home, away): row}. Rows saved before there were leagues are Serie A."""
     saved = DATA / FORECASTS
     if not saved.exists():
         return {}
     with saved.open(newline="", encoding="utf-8") as f:
-        return {(r["home"], r["away"]): r for r in csv.DictReader(f)}
+        rows = list(csv.DictReader(f))
+    for r in rows:
+        r["league"] = r.get("league") or SERIE_A.slug
+    return {(r["league"], r["home"], r["away"]): r for r in rows}
 
 
-def record(matches, now=None):
+def record(league, matches, now=None):
     """Save each forecast until kick-off; after that the row is never touched again."""
     now = now or datetime.now(timezone.utc)
     log = read_log()
+
+    def cells(quoted):
+        return [f"{v:.4f}" for v in (*quoted[0], quoted[1])] if quoted else [""] * 4
+
     for m in matches:
         kickoff = m["kickoff"]
         if not kickoff or kickoff <= now:
             continue
-        own, quoted = m["own"], m["odds"]
-        values = [own["home"], own["draw"], own["away"], own["over"]]
-        values += [*quoted[0], quoted[1]] if quoted else [""] * 4
-        row = [kickoff.isoformat(), m["home"], m["away"], now.isoformat(timespec="seconds")]
-        row += [v if v == "" else f"{v:.4f}" for v in values]
-        log[m["home"], m["away"]] = dict(zip(LOG_FIELDS, row))
+        key = league.slug, m["home"], m["away"]
+        own = m["own"]
+        first = [log.get(key, {}).get(c) for c in LOG_FIELDS[-4:]]
+        row = [league.slug, kickoff.isoformat(), m["home"], m["away"], now.isoformat(timespec="seconds")]
+        row += [f"{own[k]:.4f}" for k in ("home", "draw", "away", "over")]
+        row += cells(m["odds"]) + (first if first[0] else cells(m.get("early")))
+        log[key] = dict(zip(LOG_FIELDS, row))
     temporary = DATA / (FORECASTS + ".tmp")
     with temporary.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, LOG_FIELDS)
@@ -355,24 +375,34 @@ def record(matches, now=None):
     temporary.replace(DATA / FORECASTS)
 
 
-def score_log(results):
-    """How the saved forecasts did against what happened."""
-    finished = {(r["HomeTeam"], r["AwayTeam"]): r for r in results}
-    totals, n = {"model": [0, 0.0], "bookmakers": [0, 0.0]}, 0
-    for key, row in read_log().items():
-        if key not in finished or not row["odds_home"]:
-            continue
-        r, n = finished[key], n + 1
+def tally(name, columns, rows):
+    """One line: how often the favourite of these probabilities won, and their log loss."""
+    hits, loss = 0, 0.0
+    for row, r in rows:
         actual = 0 if r["FTHG"] > r["FTAG"] else 1 if r["FTHG"] == r["FTAG"] else 2
-        for name, columns in (("model", ("home_p", "draw_p", "away_p")),
-                              ("bookmakers", ("odds_home", "odds_draw", "odds_away"))):
-            probs = [float(row[c]) for c in columns]
-            totals[name][0] += max(range(3), key=probs.__getitem__) == actual
-            totals[name][1] -= math.log(max(probs[actual], 1e-9))
-    if not n:
-        return "No finished match with a saved forecast and odds yet."
-    return "\n".join([f"{n} matches with a forecast saved before kick-off"] + [
-        f"{name:12}correct {hits / n:.0%}  log loss {loss / n:.3f}" for name, (hits, loss) in totals.items()])
+        probs = [float(row[c]) for c in columns]
+        hits += max(range(3), key=probs.__getitem__) == actual
+        loss -= math.log(max(probs[actual], 1e-9))
+    return f"{name:12}correct {hits / len(rows):.0%}  log loss {loss / len(rows):.3f}"
+
+
+def score_log(results_by_slug):
+    """How the saved forecasts did against what happened, per league."""
+    log, blocks = read_log(), []
+    for league in leagues.LEAGUES:
+        finished = {(r["HomeTeam"], r["AwayTeam"]): r for r in results_by_slug.get(league.slug, [])}
+        rows = [(row, finished[home, away]) for (slug, home, away), row in log.items()
+                if slug == league.slug and (home, away) in finished]
+        lines = []
+        for column, name in (("odds", "bookmakers"), ("early", "early odds")):
+            both = [x for x in rows if x[0].get(f"{column}_home")]
+            if both:
+                lines += [f"{len(both)} matches with a forecast and {name} saved before kick-off",
+                          tally("model", ("home_p", "draw_p", "away_p"), both),
+                          tally(name, (f"{column}_home", f"{column}_draw", f"{column}_away"), both)]
+        if lines:
+            blocks.append("\n".join([league.title, *lines]))
+    return "\n\n".join(blocks) or "No finished match with a saved forecast and odds yet."
 
 
 def render(league, today, warning=""):
@@ -424,17 +454,20 @@ def refresh():
                 warnings.append(warning)
             except Exception as e:
                 warnings.append(f"Player data not refreshed: {e}")
-            if league is SERIE_A:
-                try:
-                    record(predictions(league, date.today())[0])
-                except Exception as e:
-                    warnings.append(f"Forecasts not saved: {e}")
+            try:
+                record(league, predictions(league, date.today())[0])
+            except Exception as e:
+                warnings.append(f"Forecasts not saved: {e}")
         except Exception as e:  # one league's trouble must not stop the others
             warnings.append(f"Refresh failed: {e}")
         if problems:
             warnings.insert(0, "Refresh failed for some files, showing saved data. " + "; ".join(problems))
         out[league.slug] = " ".join(filter(None, warnings))
     return out
+
+
+def summary(warnings):
+    return " ".join(f"{leagues.find(slug).title}: {w}" for slug, w in warnings.items() if w)
 
 
 def build_site(warning):
@@ -636,13 +669,26 @@ def self_test():
     assert not players.due(seen(11), noon + hours(90), noon) and players.due(seen(13), noon + hours(90), noon)
     check_cut_download()
 
+    quote = {"home_win": 2.0, "draw": 4.0, "away_win": 4.0, "over_25_goals": 2.0, "under_25_goals": 2.0}
+    assert early_market({"odds": quote}) == ([0.5, 0.25, 0.25], 0.5)
+    assert early_market({"odds": {**quote, "draw": None}}) is None and early_market({}) is None and early_market(None) is None
+
     # forecasts change until kick-off, then freeze
     real, DATA = DATA, Path(tempfile.mkdtemp())
     kickoff = datetime(2027, 1, 2, 12, tzinfo=timezone.utc)
     match = {"home": "Inter", "away": "Monza", "kickoff": kickoff, "own": probabilities(2, 1), "odds": None}
-    record([match], kickoff.replace(day=1))
-    record([{**match, "own": probabilities(1, 2)}], kickoff.replace(day=3))
-    assert float(read_log()["Inter", "Monza"]["home_p"]) > 0.5
+    record(SERIE_A, [match], kickoff.replace(day=1))
+    record(SERIE_A, [{**match, "own": probabilities(1, 2)}], kickoff.replace(day=3))
+    assert float(read_log()["serie-a", "Inter", "Monza"]["home_p"]) > 0.5
+
+    # a log saved before there were leagues is kept; the first early odds seen are never overwritten
+    old = "kickoff,home,away,updated,home_p,draw_p,away_p,over_p,odds_home,odds_draw,odds_away,odds_over\n"
+    (DATA / FORECASTS).write_text(old + "2027-01-02T12:00:00+00:00,Inter,Monza,x,0.7000,0.2,0.1,0.5,,,,\n", encoding="utf-8")
+    arsenal = {**match, "home": "Arsenal", "away": "Everton"}
+    record(england, [{**arsenal, "early": ([0.5, 0.25, 0.25], 0.5)}], kickoff.replace(day=1))
+    record(england, [{**arsenal, "early": ([0.6, 0.2, 0.2], 0.5)}], kickoff.replace(day=1))
+    assert read_log()["serie-a", "Inter", "Monza"]["home_p"] == "0.7000"
+    assert read_log()["premier-league", "Arsenal", "Everton"]["early_home"] == "0.5000"
     DATA = real
 
     table = squad_table(squad, {"status": "predicted", "referee": 1, "referee_name": None, "out": {},
@@ -681,16 +727,16 @@ if __name__ == "__main__":
     if "--test" in sys.argv:
         self_test()
     elif "--record" in sys.argv:  # refresh and save forecasts without opening the page
-        outcome = f"{datetime.now():%Y-%m-%d %H:%M} {refresh()[SERIE_A.slug] or 'Forecasts saved.'}"
+        outcome = f"{datetime.now():%Y-%m-%d %H:%M} {summary(refresh()) or 'Forecasts saved.'}"
         with (DATA / "record.log").open("a", encoding="utf-8") as log:
             log.write(outcome + "\n")
         print(outcome)
     elif "--site" in sys.argv:  # used by .github/workflows/page.yml
-        problem = refresh()[SERIE_A.slug]
-        print(problem or "Data refreshed.")
-        build_site(problem)
+        warnings = refresh()
+        print(summary(warnings) or "Data refreshed.")
+        build_site(warnings[SERIE_A.slug])
     elif "--score" in sys.argv:
-        print(score_log(load()[0]))
+        print(score_log({l.slug: load(l)[0] for l in leagues.LEAGUES if (l.folder(DATA) / RESULTS_FILE).exists()}))
     elif "--backtest" in sys.argv:
         slug = next((a for a in sys.argv[1:] if not a.startswith("-")), SERIE_A.slug)
         league = leagues.find(slug)
