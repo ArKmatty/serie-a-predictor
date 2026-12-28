@@ -1,7 +1,7 @@
 """Serie A predictor. Run `python app.py`, open http://127.0.0.1:8765 (`--test`, `--backtest`, `--record`, `--score`, `--site`)."""
-import csv, io, json, math, os, sys, tempfile, urllib.request
+import csv, io, itertools, json, math, os, sys, tempfile, urllib.error, urllib.request
 from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -259,8 +259,7 @@ def load(league=SERIE_A):
 
 def player_data(league=SERIE_A):
     """(played matches, upcoming by 'Home|Away'), empty without player data."""
-    # shortcut: only Serie A has player data until players.py takes a league
-    return players.load() if players.KEY_FILE.exists() and league is SERIE_A else ([], {})
+    return players.load(league) if players.KEY_FILE.exists() else ([], {})
 
 
 def add_xg(league, seasons, first_year):
@@ -401,7 +400,7 @@ def refresh():
         download(ODDS_URL, DATA / "odds.csv", lambda t: parse_odds(t, SERIE_A))
     except Exception as e:
         shared = [f"odds.csv: {e}"]
-    out = {}
+    out, history = {}, players.HISTORY_PER_REFRESH
     for league in leagues.LEAGUES:
         problems, warnings = list(shared), []
         try:
@@ -416,14 +415,16 @@ def refresh():
                     download(url, folder / name, check)
                 except Exception as e:
                     problems.append(f"{name}: {e}")
+            try:
+                results = load(league)[0]
+                fixtures = json.loads(read(league, FIXTURES_FILE))
+                pairs = {(m["home"], m["away"]) for m in next_round(fixtures, results, date.today(), league)}
+                warning, downloaded = players.refresh(league, SEASON, pairs, history)
+                history -= downloaded
+                warnings.append(warning)
+            except Exception as e:
+                warnings.append(f"Player data not refreshed: {e}")
             if league is SERIE_A:
-                try:
-                    results = load(league)[0]
-                    fixtures = json.loads(read(league, FIXTURES_FILE))
-                    pairs = {(m["home"], m["away"]) for m in next_round(fixtures, results, date.today(), league)}
-                    warnings.append(players.refresh(SEASON, pairs))
-                except Exception as e:
-                    warnings.append(f"Player data not refreshed: {e}")
                 try:
                     record(predictions(league, date.today())[0])
                 except Exception as e:
@@ -512,6 +513,40 @@ def backtest_past(league):
         backtest(seasons[i], [r for s in seasons[:i + 1] for r in s], {r["HomeTeam"] for r in seasons[i - 1]}, warmup=0, played=played)
 
 
+def check_cut_download():
+    """BSD's allowance runs out half way: what arrived is kept and the next refresh continues."""
+    matches = [{"id": i, "event_date": f"2026-09-01T{i % 24:02}:00:00+00:00", "home_team": "Inter", "away_team": "Monza",
+                "home_team_id": 1, "away_team_id": 2} for i in range(40)]
+
+    def source(limit):
+        calls = itertools.count()
+
+        def get(path):
+            if path.startswith("leagues/"):
+                return {"seasons": [{"year": y, "id": y} for y in (2024, 2025, 2026)]}
+            if path.startswith("events/?"):
+                wanted = "status=finished" in path and "season_id=2026&" in path
+                return {"results": matches if wanted else [], "next": None}
+            if path.endswith("player-stats/"):
+                if next(calls) >= limit:
+                    raise urllib.error.HTTPError(path, 429, "Too Many Requests", {}, None)
+                return {"player_stats": []}
+            return {"lineups": None} if path.endswith("lineups/") else {"incidents": []}
+        return get
+
+    real = players.get, players.ROOT, players.KEY_FILE
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            players.ROOT, players.KEY_FILE = Path(folder), Path(folder)
+            players.get = source(25)
+            warning, downloaded = players.refresh(SERIE_A, 2026, set(), 300)
+            assert "429" in warning and downloaded == 25 and len(players.load()[0]) == 25
+            players.get = source(100)
+            assert players.refresh(SERIE_A, 2026, set(), 300) == ("", 15)
+        finally:
+            players.get, players.ROOT, players.KEY_FILE = real
+
+
 def self_test():
     global DATA
     p = probabilities(2.0, 0.8)
@@ -580,6 +615,26 @@ def self_test():
     assert dear.value_edge("Inter", "Monza") > 0 > dear.value_edge("Monza", "Inter")
     assert dear.value_edge("Inter", "Roma") == 0
     assert model_goals(model, dear, "Inter", "Monza")[0] > expected_goals(model, "Inter", "Monza")[0]
+
+    assert players.allowance('"football";r=1706;t=27936') == 1706 and players.allowance(None) is None
+    listed = [{"id": i, "event_date": f"2026-09-{i:02}T18:00:00+00:00"} for i in range(1, 6)]
+    assert [e["id"] for e in players.to_download(listed, {"5": {}}, None, 2)] == [4, 3]  # newest first, saved ones skipped
+    assert players.to_download(listed, {}, players.RESERVE, 300) == []
+    assert len(players.to_download(listed, {}, players.RESERVE + 6, 300)) == 2  # 3 requests a match
+
+    noon = datetime(2027, 1, 2, 12, tzinfo=timezone.utc)
+
+    def hours(n):
+        return timedelta(hours=n)
+
+    def seen(n):
+        return {"fetched": (noon - hours(n)).isoformat()}
+
+    assert players.due(None, noon + hours(90), noon)
+    assert players.due(seen(0.4), noon + hours(2), noon)  # within 3 hours of kick-off: every time
+    assert not players.due(seen(5), noon + hours(20), noon) and players.due(seen(7), noon + hours(20), noon)
+    assert not players.due(seen(11), noon + hours(90), noon) and players.due(seen(13), noon + hours(90), noon)
+    check_cut_download()
 
     # forecasts change until kick-off, then freeze
     real, DATA = DATA, Path(tempfile.mkdtemp())

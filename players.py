@@ -2,51 +2,74 @@
 
 Needs a free key in bsd_key.txt. The key is sent only to BSD and never shown.
 """
-import json, math, urllib.request
+import json, math, re, time, urllib.error, urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from leagues import SERIE_A
 
 ROOT = Path(__file__).parent
-CACHE = ROOT / "data" / "bsd"
 KEY_FILE = ROOT / "bsd_key.txt"
 API = "https://sports.bzzoiro.com/api/v2/"
-LEAGUE = 4  # Serie A
+RESERVE = 2500  # of BSD's 7,500 requests a day, kept for upcoming matches (PC and GitHub share them)
+HISTORY_PER_REFRESH = 300  # played matches downloaded per refresh, over all leagues
+left = None  # requests left today, as BSD last said
+
+
+def cache(league):
+    return league.folder(ROOT / "data") / "bsd"
+
+
+CACHE = cache(SERIE_A)  # used by tools/
 
 # card model settings, chosen on Aug 2025 - mid Jan 2026 (tools/tune_cards.py)
 SETTINGS = {"half_life": 800, "prior_90s": 35, "foul_prior_90s": 2, "foul_share": 0.6,
             "referee_power": 1, "opponent_power": 1, "scale": 1.0}
 
 
+def allowance(header):
+    """Requests left, from BSD's `ratelimit` header."""
+    found = re.search(r";r=(\d+)", header or "")
+    return int(found[1]) if found else None
+
+
 def get(path):
+    global left
     request = urllib.request.Request(API + path, headers={
         "Authorization": "Token " + KEY_FILE.read_text(encoding="utf-8-sig").strip(),
         "User-Agent": "python-client"})
-    with urllib.request.urlopen(request, timeout=40) as response:
-        return json.load(response)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=40) as response:
+                seen = allowance(response.headers.get("ratelimit"))
+                left = left if seen is None else seen
+                return json.load(response)
+        except urllib.error.HTTPError:  # an answer, 429 included: asking again won't help
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt == 2:
+                raise
+            time.sleep(2)
 
 
-def events(season_id, **filters):
+def events(league, season_id, **filters):
     query = "".join(f"&{k}={v}" for k, v in filters.items())
     found, page = [], {"next": True}
     while page["next"]:
-        page = get(f"events/?league_id={LEAGUE}&season_id={season_id}&limit=200&offset={len(found)}{query}")
+        page = get(f"events/?league_id={league.bsd}&season_id={season_id}&limit=200&offset={len(found)}{query}")
         found += page["results"]
     return found
 
 
-team = SERIE_A.team
-
-
-def match_record(event):
+def match_record(league, event):
     """One played match: who started and what each player did."""
     stats = get(f"events/{event['id']}/player-stats/")["player_stats"]
     lineups = get(f"events/{event['id']}/lineups/")["lineups"] or {}
     starters = {p["id"] for side in lineups.values() for p in side["players"]}
-    sides = {event["home_team_id"]: team(event["home_team"]), event["away_team_id"]: team(event["away_team"])}
+    sides = {event["home_team_id"]: league.team(event["home_team"]),
+             event["away_team_id"]: league.team(event["away_team"])}
     rows = [{"id": s["player_id"], "team": sides[s["team_id"]],
              "start": s["player_id"] in starters, "min": s["minutes_played"],
              "shots": s.get("total_shots") or 0, "on": s.get("shots_on_target") or 0,
@@ -55,7 +78,7 @@ def match_record(event):
             for s in stats if s.get("minutes_played") and s["team_id"] in sides]
     mark_starters(rows)
     fill_cards(event["id"], rows)
-    return {"date": event["event_date"][:10], "home": team(event["home_team"]), "away": team(event["away_team"]),
+    return {"date": event["event_date"][:10], "home": sides[event["home_team_id"]], "away": sides[event["away_team_id"]],
             "referee": event.get("referee_id"), "rows": rows}
 
 
@@ -78,40 +101,105 @@ def fill_cards(event_id, rows):
         r["yellow"] = int(r["id"] in booked)
 
 
-def update_history(season):
-    """Download played matches not saved yet, for this season and the two before."""
-    CACHE.mkdir(parents=True, exist_ok=True)
-    seasons = {s["year"]: s["id"] for s in get(f"leagues/{LEAGUE}/seasons/")["seasons"]}
-    for year in (season - 2, season - 1, season):
-        saved = CACHE / f"matches_{year}.json"
-        matches = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {}
-        new = [e for e in events(seasons[year], status="finished") if str(e["id"]) not in matches]
-        if new:
-            with ThreadPoolExecutor(4) as pool:
-                matches.update({str(e["id"]): r for e, r in zip(new, pool.map(match_record, new))})
-            saved.write_text(json.dumps(matches), encoding="utf-8")
-    return seasons
+def to_download(events, saved, left, cap):
+    """The unsaved matches the allowance has room for, newest first."""
+    if left is not None:
+        cap = min(cap, max(0, left - RESERVE) // 3)  # 3 requests a match
+    new = sorted((e for e in events if str(e["id"]) not in saved), key=lambda e: e["event_date"], reverse=True)
+    return new[:max(0, cap)]
 
 
-def update_upcoming(season, seasons, wanted):
-    """Lineups, absences and referee for the (home, away) pairs in `wanted`."""
-    out = {}
-    for e in events(seasons[season], status="notstarted"):
-        pair = team(e["home_team"]), team(e["away_team"])
-        if pair not in wanted:
+def read_json(path, default):
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def update_history(league, season, seasons, cap):
+    """Download unsaved matches of this season and the two before. Returns (saved, listed)."""
+    folder = cache(league)
+    complete = read_json(folder / "complete.json", [])
+    have = total = 0
+    for year in (season, season - 1, season - 2):
+        saved = folder / f"matches_{year}.json"
+        matches = read_json(saved, {})
+        if year in complete:
+            have, total = have + len(matches), total + len(matches)
             continue
-        data = get(f"events/{e['id']}/lineups/")
-        referee = get(f"events/{e['id']}/").get("referee_id")
-        out["|".join(pair)] = {
-            "kickoff": e["event_date"],
-            "status": data.get("lineup_status"), "referee": referee,
-            "referee_name": get(f"referees/{referee}/")["name"] if referee else None,
-            "lineups": {side: [{"id": p["id"], "name": p["short_name"] or p["name"], "position": p.get("position"),
-                                "number": p.get("jersey_number")} for p in info["players"]]
-                        for side, info in (data.get("lineups") or {}).items()},
-            "formations": {side: info.get("formation") for side, info in (data.get("lineups") or {}).items()},
-            "out": data.get("unavailable_players") or {}}
-    (CACHE / "upcoming.json").write_text(json.dumps(out), encoding="utf-8")
+        listing = folder / f"events_{year}.json"  # a past season's list never changes: ask once
+        listed = read_json(listing, [])
+        if not listed:
+            listed = [{k: e[k] for k in ("id", "event_date", "home_team", "away_team", "home_team_id",
+                                         "away_team_id", "referee_id") if k in e}
+                      for e in events(league, seasons[year], status="finished")]
+            if listed and year < season:
+                write_json(listing, listed)
+        new = to_download(listed, matches, left, cap)
+        cap -= len(new)
+        for i in range(0, len(new), 20):
+            batch, stop = new[i:i + 20], None
+            with ThreadPoolExecutor(4) as pool:
+                jobs = [pool.submit(match_record, league, e) for e in batch]
+            for e, job in zip(batch, jobs):
+                try:
+                    matches[str(e["id"])] = job.result()
+                except urllib.error.HTTPError as error:
+                    if error.code == 429:
+                        stop = error
+                except Exception:  # one broken match: tried again next time
+                    pass
+            write_json(saved, matches)
+            if stop:
+                raise stop
+        missing = sum(str(e["id"]) not in matches for e in listed)
+        have, total = have + len(listed) - missing, total + len(listed)
+        if listed and not missing and year < season:
+            complete.append(year)
+            write_json(folder / "complete.json", complete)
+    return have, total
+
+
+def due(entry, kickoff, now):
+    """Whether an upcoming match should be asked about again."""
+    if not entry or "fetched" not in entry:
+        return True
+    ahead = kickoff - now
+    if ahead <= timedelta(hours=3):
+        return True
+    return now - datetime.fromisoformat(entry["fetched"]) > timedelta(hours=6 if ahead <= timedelta(hours=24) else 12)
+
+
+def update_upcoming(league, season_id, wanted):
+    """Lineups, absences, referee and odds for the (home, away) pairs in `wanted`. Returns the pairs not found."""
+    saved = cache(league) / "upcoming.json"
+    out = {k: v for k, v in read_json(saved, {}).items() if tuple(k.split("|")) in wanted}
+    now = datetime.now(timezone.utc)
+    try:
+        for e in events(league, season_id, status="notstarted") if wanted else []:
+            pair = league.team(e["home_team"]), league.team(e["away_team"])
+            if pair not in wanted:
+                continue
+            key = "|".join(pair)
+            if due(out.get(key), datetime.fromisoformat(e["event_date"]), now):
+                data = get(f"events/{e['id']}/lineups/")
+                referee = get(f"events/{e['id']}/").get("referee_id")
+                out[key] = {
+                    "fetched": now.isoformat(timespec="seconds"),
+                    "status": data.get("lineup_status"), "referee": referee,
+                    "referee_name": get(f"referees/{referee}/")["name"] if referee else None,
+                    "lineups": {side: [{"id": p["id"], "name": p["short_name"] or p["name"], "position": p.get("position"),
+                                        "number": p.get("jersey_number")} for p in info["players"]]
+                                for side, info in (data.get("lineups") or {}).items()},
+                    "formations": {side: info.get("formation") for side, info in (data.get("lineups") or {}).items()},
+                    "out": data.get("unavailable_players") or {},
+                    "odds": get(f"events/{e['id']}/odds/").get("odds") or {}}
+            if key in out:
+                out[key]["kickoff"] = e["event_date"]
+    finally:  # keep what arrived before a failure
+        write_json(saved, out)
+    return [pair for pair in sorted(wanted) if "|".join(pair) not in out]
 
 
 def on_pitch(xi, formation, confirmed):
@@ -143,24 +231,29 @@ def on_pitch(xi, formation, confirmed):
     return lines
 
 
-def refresh(season, wanted):
-    """Returns a warning, or '' when all is well. Saved data survives a failure."""
+def refresh(league, season, wanted, cap):
+    """Returns (warning or '', matches downloaded). Saved data survives a failure."""
     if not KEY_FILE.exists():
-        return ""
+        return "", 0
+    before = len(load(league)[0])
     try:
-        update_upcoming(season, update_history(season), wanted)
-        return ""
+        cache(league).mkdir(parents=True, exist_ok=True)
+        seasons = {s["year"]: s["id"] for s in get(f"leagues/{league.bsd}/seasons/")["seasons"]}
+        unknown = update_upcoming(league, seasons[season], wanted)  # first: it matters more than history
+        have, total = update_history(league, season, seasons, cap)
+        warnings = [f"No player data found for {home} - {away}." for home, away in unknown]
+        if have < total:
+            warnings.append(f"Player history still downloading: {have} of {total} matches.")
+        warning = " ".join(warnings)
     except Exception as e:
-        return f"Player data refresh failed, showing saved data: {e}"
+        warning = f"Player data refresh failed, showing saved data: {e}"
+    return warning, len(load(league)[0]) - before
 
 
-def load():
+def load(league=SERIE_A):
     """(played matches oldest first, upcoming by 'Home|Away')."""
-    matches = [m for f in sorted(CACHE.glob("matches_*.json"))
-               for m in json.loads(f.read_text(encoding="utf-8")).values()]
-    saved = CACHE / "upcoming.json"
-    upcoming = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {}
-    return sorted(matches, key=lambda m: m["date"]), upcoming
+    matches = [m for f in sorted(cache(league).glob("matches_*.json")) for m in read_json(f, {}).values()]
+    return sorted(matches, key=lambda m: m["date"]), read_json(cache(league) / "upcoming.json", {})
 
 
 def xg_totals(matches):
