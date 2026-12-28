@@ -1,0 +1,9 @@
+bsd_key.txt
+data/
+site/
+__pycache__/
+# private notes and local settings
+.claude/
+CLAUDE.md
+HANDOFF.md
+docs/

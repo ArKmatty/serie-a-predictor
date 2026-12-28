@@ -1,0 +1,45 @@
+name: Public page
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:  # UTC
+    - cron: "17 5 * * *"
+    - cron: "17,47 10-20 * * *"  # lineups are confirmed about an hour before kick-off
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: page
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      TZ: Europe/Rome  # kick-off times are shown in local time
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v6  # played matches are downloaded once
+        with:
+          path: data
+          key: data-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: data-
+      - run: python app.py --test
+      - name: Build the page
+        env:
+          BSD_KEY: ${{ secrets.BSD_KEY }}
+        run: |
+          printf %s "$BSD_KEY" > bsd_key.txt
+          python app.py --site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site  # only the finished page, never the key or the data
+      - id: deploy
+        uses: actions/deploy-pages@v5

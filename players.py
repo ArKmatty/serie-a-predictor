@@ -1,0 +1,256 @@
+"""Player shots, fouls and yellow card chance, from BSD (sports.bzzoiro.com).
+
+Needs a free key in bsd_key.txt. The key is sent only to BSD and never shown.
+"""
+import json, math, urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+CACHE = ROOT / "data" / "bsd"
+KEY_FILE = ROOT / "bsd_key.txt"
+API = "https://sports.bzzoiro.com/api/v2/"
+LEAGUE = 4  # Serie A
+TEAM_NAMES = {"Hellas Verona": "Verona", "AC Milan": "Milan", "AS Roma": "Roma", "SSC Napoli": "Napoli"}  # BSD -> results name
+
+# card model settings, chosen on Aug 2025 - mid Jan 2026 (tools/tune_cards.py)
+SETTINGS = {"half_life": 800, "prior_90s": 35, "foul_prior_90s": 2, "foul_share": 0.6,
+            "referee_power": 1, "opponent_power": 1, "scale": 1.0}
+
+
+def get(path):
+    request = urllib.request.Request(API + path, headers={
+        "Authorization": "Token " + KEY_FILE.read_text(encoding="utf-8-sig").strip(),
+        "User-Agent": "python-client"})
+    with urllib.request.urlopen(request, timeout=40) as response:
+        return json.load(response)
+
+
+def events(season_id, **filters):
+    query = "".join(f"&{k}={v}" for k, v in filters.items())
+    found, page = [], {"next": True}
+    while page["next"]:
+        page = get(f"events/?league_id={LEAGUE}&season_id={season_id}&limit=200&offset={len(found)}{query}")
+        found += page["results"]
+    return found
+
+
+def team(name):
+    return TEAM_NAMES.get(name, name)
+
+
+def match_record(event):
+    """One played match: who started and what each player did."""
+    stats = get(f"events/{event['id']}/player-stats/")["player_stats"]
+    lineups = get(f"events/{event['id']}/lineups/")["lineups"] or {}
+    starters = {p["id"] for side in lineups.values() for p in side["players"]}
+    sides = {event["home_team_id"]: team(event["home_team"]), event["away_team_id"]: team(event["away_team"])}
+    rows = [{"id": s["player_id"], "team": sides[s["team_id"]],
+             "start": s["player_id"] in starters, "min": s["minutes_played"],
+             "shots": s.get("total_shots") or 0, "on": s.get("shots_on_target") or 0,
+             "fouls": s.get("fouls") or 0, "yellow": min(1, s.get("yellow_card") or 0),
+             "xg": s.get("expected_goals") or 0, "value": s.get("market_value_eur")}
+            for s in stats if s.get("minutes_played") and s["team_id"] in sides]
+    mark_starters(rows)
+    fill_cards(event["id"], rows)
+    return {"date": event["event_date"][:10], "home": team(event["home_team"]), "away": team(event["away_team"]),
+            "referee": event.get("referee_id"), "rows": rows}
+
+
+def mark_starters(rows):
+    """Some lineups carry no player ids; then the 11 with most minutes count as starters."""
+    for side in {r["team"] for r in rows}:
+        mine = sorted((r for r in rows if r["team"] == side), key=lambda r: -r["min"])
+        if sum(r["start"] for r in mine) != 11:
+            for i, r in enumerate(mine):
+                r["start"] = i < 11
+
+
+def fill_cards(event_id, rows):
+    """BSD's player figures lack yellow cards for Aug-Nov 2025; the match timeline has them."""
+    if any(r["yellow"] for r in rows):
+        return
+    booked = {i.get("player_id") for i in get(f"events/{event_id}/incidents/")["incidents"]
+              if i.get("type") == "card" and i.get("card_type") != "red"}
+    for r in rows:
+        r["yellow"] = int(r["id"] in booked)
+
+
+def update_history(season):
+    """Download played matches not saved yet, for this season and the two before."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    seasons = {s["year"]: s["id"] for s in get(f"leagues/{LEAGUE}/seasons/")["seasons"]}
+    for year in (season - 2, season - 1, season):
+        saved = CACHE / f"matches_{year}.json"
+        matches = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {}
+        new = [e for e in events(seasons[year], status="finished") if str(e["id"]) not in matches]
+        if new:
+            with ThreadPoolExecutor(4) as pool:
+                matches.update({str(e["id"]): r for e, r in zip(new, pool.map(match_record, new))})
+            saved.write_text(json.dumps(matches), encoding="utf-8")
+    return seasons
+
+
+def update_upcoming(season, seasons, wanted):
+    """Lineups, absences and referee for the (home, away) pairs in `wanted`."""
+    out = {}
+    for e in events(seasons[season], status="notstarted"):
+        pair = team(e["home_team"]), team(e["away_team"])
+        if pair not in wanted:
+            continue
+        data = get(f"events/{e['id']}/lineups/")
+        referee = get(f"events/{e['id']}/").get("referee_id")
+        out["|".join(pair)] = {
+            "kickoff": e["event_date"],
+            "status": data.get("lineup_status"), "referee": referee,
+            "referee_name": get(f"referees/{referee}/")["name"] if referee else None,
+            "lineups": {side: [{"id": p["id"], "name": p["short_name"] or p["name"], "position": p.get("position"),
+                                "number": p.get("jersey_number")} for p in info["players"]]
+                        for side, info in (data.get("lineups") or {}).items()},
+            "formations": {side: info.get("formation") for side, info in (data.get("lineups") or {}).items()},
+            "out": data.get("unavailable_players") or {}}
+    (CACHE / "upcoming.json").write_text(json.dumps(out), encoding="utf-8")
+
+
+def on_pitch(xi, formation, confirmed):
+    """Lines from goalkeeper to attack, each from the team's left to its right. None if players and formation don't fit.
+
+    BSD gives no exact spots, only an order: confirmed lineups run right to left (24 checked, Dec 2026),
+    predicted ones left to right, except that a back three puts wing-backs before central midfielders.
+    """
+    try:
+        sizes = [int(n) for n in (formation or "").split("-")]
+    except ValueError:
+        return None
+    keeper = [p for p in xi if p.get("position") == "G"]
+    rest = [p for p in xi if p.get("position") != "G"]
+    if len(keeper) != 1 or len(rest) != 10 or sum(sizes) != 10 or min(sizes) < 1:
+        return None
+    if not confirmed and sizes[0] == 3:
+        backs = [p for p in rest if p.get("position") == "D"][:3]
+        if len(backs) == 3:
+            rest = backs + [p for p in rest if p not in backs]
+        if sizes[1] >= 4:
+            rest.insert(2 + sizes[1], rest.pop(4))  # right wing-back, listed second
+        if sizes[-2:] == [2, 1]:
+            rest.append(rest.pop(-2))  # striker, listed between the two behind him
+    lines = [keeper]
+    for n in sizes:
+        lines.append(rest[:n][::-1] if confirmed else rest[:n])
+        rest = rest[n:]
+    return lines
+
+
+def refresh(season, wanted):
+    """Returns a warning, or '' when all is well. Saved data survives a failure."""
+    if not KEY_FILE.exists():
+        return ""
+    try:
+        update_upcoming(season, update_history(season), wanted)
+        return ""
+    except Exception as e:
+        return f"Player data refresh failed, showing saved data: {e}"
+
+
+def load():
+    """(played matches oldest first, upcoming by 'Home|Away')."""
+    matches = [m for f in sorted(CACHE.glob("matches_*.json"))
+               for m in json.loads(f.read_text(encoding="utf-8")).values()]
+    saved = CACHE / "upcoming.json"
+    upcoming = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {}
+    return sorted(matches, key=lambda m: m["date"]), upcoming
+
+
+def xg_totals(matches):
+    """{(season start year, home, away): (home xG, away xG)}."""
+    totals = {}
+    for m in matches:
+        day = date.fromisoformat(m["date"])
+        year = day.year if day.month >= 7 else day.year - 1
+        totals[year, m["home"], m["away"]] = tuple(
+            sum(r.get("xg", 0) for r in m["rows"] if r["team"] == m[side]) for side in ("home", "away"))
+    return totals
+
+
+class Model:
+    """Everything known before `day`."""
+
+    def __init__(self, matches, day, settings=SETTINGS):
+        self.s = settings
+        self.players = defaultdict(lambda: defaultdict(float))
+        referees, against = defaultdict(lambda: [0.0, 0]), defaultdict(lambda: [0.0, 0.0])
+        total = defaultdict(float)
+        self.values, self.lineups = {}, defaultdict(list)
+        for m in matches:
+            age = (day - date.fromisoformat(m["date"])).days
+            if age <= 0:
+                continue
+            for r in m["rows"]:
+                if r.get("value"):
+                    self.values[r["id"]] = r["value"]  # matches come oldest first
+            for side in (m["home"], m["away"]):
+                self.lineups[side].append([r["id"] for r in m["rows"] if r["team"] == side and r["start"]])
+            w = 0.5 ** (age / settings["half_life"])
+            cards = sum(r["yellow"] for r in m["rows"])
+            total["matches"] += w
+            total["match_cards"] += w * cards
+            if m["referee"]:
+                referees[m["referee"]][0] += cards
+                referees[m["referee"]][1] += 1
+            for side, opponent in ((m["home"], m["away"]), (m["away"], m["home"])):
+                against[opponent][0] += w * sum(r["yellow"] for r in m["rows"] if r["team"] == side)
+                against[opponent][1] += w
+            for r in m["rows"]:
+                p = self.players[r["id"]]
+                for key in ("min", "shots", "on", "fouls", "yellow"):
+                    p[key] += w * r[key]
+                    total[key] += w * r[key]
+                p["apps"] += w
+                if r["start"]:
+                    p["starts"] += w
+                    p["start_min"] += w * r["min"]
+        self.card_rate = total["yellow"] / max(total["min"] / 90, 1e-9)
+        self.foul_rate = total["fouls"] / max(total["min"] / 90, 1e-9)
+        mean = max(total["match_cards"] / max(total["matches"], 1e-9), 1e-9)
+        # a referee or opponent starts as average, worth 10 matches
+        self.referee = {k: (c + 10 * mean) / (n + 10) / mean for k, (c, n) in referees.items()}
+        self.opponent = {k: (c + 10 * mean / 2) / (n + 10) / (mean / 2) for k, (c, n) in against.items()}
+
+    def player(self, pid):
+        """Per-90 averages, or None with less than two full matches."""
+        p = self.players.get(pid)
+        if not p or p["min"] < 180:
+            return None
+        nineties = p["min"] / 90
+        return {k: p[k] / nineties for k in ("shots", "on", "fouls")}
+
+    def card_chance(self, pid, opponent, referee=None):
+        """Chance of a yellow card if he starts."""
+        s, p = self.s, self.players.get(pid, {})
+        nineties = p.get("min", 0) / 90
+        fouls = (p.get("fouls", 0) + s["foul_prior_90s"] * self.foul_rate) / (nineties + s["foul_prior_90s"])
+        prior = self.card_rate * (1 - s["foul_share"] + s["foul_share"] * fouls / self.foul_rate)
+        rate = (p.get("yellow", 0) + s["prior_90s"] * prior) / (nineties + s["prior_90s"])
+        minutes = (p.get("start_min", 0) + 2 * 80) / (p.get("starts", 0) + 2)
+        expected = (rate * minutes / 90 * s["scale"]
+                    * self.referee.get(referee, 1) ** s["referee_power"]
+                    * self.opponent.get(opponent, 1) ** s["opponent_power"])
+        return 1 - math.exp(-expected)
+
+    def squad_value(self, team, confirmed=None):
+        """Log market value of the XI: the confirmed one, else the average of the last five. None if unknown."""
+        recent = self.lineups.get(team, [])
+        if len(recent) < 4:
+            return None
+        elevens = [confirmed] if confirmed else recent[-5:]
+        return sum(math.log(sum(self.values.get(p, 3e6) for p in xi)) for xi in elevens) / len(elevens)
+
+    def value_edge(self, home, away, info=None):
+        """How much dearer the home XI is than the away XI, in log terms. 0 if either is unknown."""
+        xi = {}
+        if info and info.get("status") == "confirmed":
+            xi = {side: [p["id"] for p in players] for side, players in info["lineups"].items()}
+        h, a = self.squad_value(home, xi.get("home")), self.squad_value(away, xi.get("away"))
+        return 0.0 if h is None or a is None else h - a
