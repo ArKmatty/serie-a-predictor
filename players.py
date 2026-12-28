@@ -320,7 +320,9 @@ class Model:
         return {k: p[k] / nineties for k in ("shots", "on", "fouls")}
 
     def card_chance(self, pid, opponent, referee=None):
-        """Chance of a yellow card if he starts."""
+        """Chance of a yellow card if he starts, or None before any history."""
+        if not self.card_rate:
+            return None
         s, p = self.s, self.players.get(pid, {})
         nineties = p.get("min", 0) / 90
         fouls = (p.get("fouls", 0) + s["foul_prior_90s"] * self.foul_rate) / (nineties + s["foul_prior_90s"])

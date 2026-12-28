@@ -1,11 +1,17 @@
 """The page: one round as a pools slip. All downloaded text is escaped."""
+from collections import Counter
 from html import escape
+
+from leagues import LEAGUES, SERIE_A
 
 STYLE = """
 :root{color-scheme:light dark;font-family:system-ui,sans-serif;line-height:1.45;
   --line:light-dark(#0000001a,#ffffff1f);--soft:light-dark(#00000008,#ffffff0a);
   --dim:light-dark(#5c5c5c,#a3a3a3);--pick:light-dark(#dcefd9,#1f4426);--warn:light-dark(#8a4b00,#f0b04a)}
 body{max-width:46rem;margin:auto;padding:1rem;font-variant-numeric:tabular-nums}
+nav{display:flex;flex-wrap:wrap;gap:.25rem;margin-bottom:.8rem}
+nav a{display:flex;align-items:center;min-height:2.75rem;padding:0 .7rem;border-radius:.5rem;color:inherit;text-decoration:none}
+nav a:hover{background:var(--soft)}nav a[aria-current]{background:var(--pick);font-weight:600}
 header{display:flex;justify-content:space-between;align-items:center;gap:1rem}
 h1{margin:0;font-size:1.5rem}h2{margin:1.2rem 0 .3rem;font-size:.9rem}
 .dim,small{color:var(--dim)}
@@ -56,23 +62,33 @@ details details>summary{cursor:pointer;padding:.3rem 0}
 """
 
 
-REFRESH = "<form method=post action=/refresh><button>Refresh data</button></form>"
+REFRESH = "<form method=post action=refresh><button>Refresh data</button></form>"  # relative: stays on the league
 
 
-def shell(title, body, warning="", built=None):
+def nav(league):
+    """Links to every league, relative so they work locally and on the public site."""
+    root = "" if league is SERIE_A else "../"
+    links = ""
+    for other in LEAGUES:
+        href = (root or "./") if other is SERIE_A else f"{root}{other.slug}/"
+        links += f"<a href='{href}'{' aria-current=page' if other is league else ''}>{escape(other.title)}</a>"
+    return f"<nav aria-label=Leagues>{links}</nav>"
+
+
+def shell(league, title, body, warning="", built=None):
     """`built` = when the public copy was made; it has no refresh button and asks search engines to stay out."""
     footer = (f"<p><small>Updated {built.day} {built:%B, %H:%M} (Italian time). Estimates for personal interest, not "
               f"betting advice. Data: football-data.co.uk, openfootball, BSD.</small></p>") if built else ""
     note = f"<p role=alert>{escape(warning)}</p>" if warning else ""
     return (f"<!doctype html><html lang=en><meta charset=utf-8>"
             f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"{'<meta name=robots content=noindex>' if built else ''}<title>Serie A predictor</title>"
-            f"<style>{STYLE}</style><header><div><h1>{escape(title)}</h1>{body[0]}</div>"
+            f"{'<meta name=robots content=noindex>' if built else ''}<title>{escape(league.title)} predictor</title>"
+            f"<style>{STYLE}</style>{nav(league)}<header><div><h1>{escape(title)}</h1>{body[0]}</div>"
             f"{'' if built else REFRESH}</header>{note}{body[1]}{footer}")
 
 
-def error(message, warning=""):
-    return shell("Cannot show predictions", ("", f"<p>{escape(message)}</p>"), warning)
+def error(league, message, warning="", built=None):
+    return shell(league, "Cannot show predictions", ("", f"<p>{escape(message)}</p>"), warning, built)
 
 
 def percent(value):
@@ -84,13 +100,16 @@ def lineups(m):
     if not squads:
         return "<p class=dim>No lineup or player data for this match.</p>"
     everyone = squads["home"]["players"] + squads["away"]["players"]
-    risks = {id(p) for p in sorted(everyone, key=lambda p: -p["card"])[:3]}
+    risks = {id(p) for p in sorted((p for p in everyone if p["card"] is not None), key=lambda p: -p["card"])[:3]}
+
+    def card(p):
+        return "–" if p["card"] is None else f"{p['card']:.0%}"
 
     def man(p):
         shots = f"{p['stats']['shots']:.1f}" if p["stats"] else "–"
         return (f"<div class=man><span class=shirt>{escape(str(p['number'] or ''))}</span>"
                 f"<span class=name>{escape(p['name'])}</span><span class=figures>{shots} shots</span>"
-                f"<span class='figures card{' risk' if id(p) in risks else ''}'>{p['card']:.0%}</span></div>")
+                f"<span class='figures card{' risk' if id(p) in risks else ''}'>{card(p)}</span></div>")
 
     pitch = ""
     if squads["home"]["lines"] and squads["away"]["lines"]:
@@ -114,7 +133,7 @@ def lineups(m):
         body = "".join(
             f"<tr><td class=left>{escape(p['name'])}</td>"
             + ("".join(f"<td>{p['stats'][k]:.1f}</td>" for k in ("shots", "on", "fouls")) if p["stats"] else "<td>–</td>" * 3)
-            + f"<td>{p['card']:.0%}</td></tr>" for p in squads[side]["players"])
+            + f"<td>{card(p)}</td></tr>" for p in squads[side]["players"])
         detail += (f"<table><tr><th class=left>{team}</th><th>Shots</th><th>On target</th><th>Fouls</th>"
                    f"<th>Card</th></tr>{body}</table>")
     referee = escape(squads["referee"]) if squads["referee"] else "not named yet"
@@ -146,8 +165,10 @@ def match(m):
                     for k in ("home", "draw", "away"))
     time = f"{m['kickoff']:%H:%M}" if m["kickoff"] else "–"
     scores = ", ".join(f"{h}-{a}" for (h, a), _ in p["scores"])
-    if m["odds"]:
-        source = (f"Figures from bookmaker odds. My model alone: 1 {percent(own['home'])}, X {percent(own['draw'])}, "
+    if m["odds_source"]:
+        quoted = "bookmaker odds (average)." if m["odds_source"] == "average" else (
+            "early bookmaker odds, which can still move.")
+        source = (f"Figures from {quoted} My model alone: 1 {percent(own['home'])}, X {percent(own['draw'])}, "
                   f"2 {percent(own['away'])}, over 2.5 {percent(own['over'])}.")
     else:
         source = "Figures from my model. Bookmaker odds are not published yet."
@@ -162,8 +183,10 @@ def match(m):
             f"<p><small>{source}</small></p>{lineups(m)}{averages(m)}</div></details>")
 
 
-def page(matches, updated, warning="", built=None):
-    title = matches[0]["round"].replace("Matchday", "Round") if matches else "No upcoming matches"
+def page(league, matches, updated, warning="", built=None):
+    title = "No upcoming matches"
+    if matches:  # a rearranged match may sit among them: name the round most of them belong to
+        title = Counter(m["round"] for m in matches).most_common(1)[0][0].replace("Matchday", "Round")
     body, day = "", None
     labels = ("<div class='row labels'><span></span><span></span><span>1</span><span>X</span><span>2</span>"
               "<span>Over 2.5</span><span>Both</span></div>")
@@ -174,4 +197,4 @@ def page(matches, updated, warning="", built=None):
         body += match(m)
     subtitle = (f"<span class=dim>Percentages. Results to {updated.day} {updated:%B}. "
                 f"Open a match for lineups and players.</span>")
-    return shell(title, (subtitle, body), warning, built)
+    return shell(league, title, (subtitle, body), warning, built)

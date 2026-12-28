@@ -288,7 +288,7 @@ def predictions(league, today):
     saved = DATA / "odds.csv"
     odds = parse_odds(saved.read_text(encoding="utf-8"), league) if saved.exists() else {}
     played, upcoming = player_data(league)
-    squads = players.Model(played, today) if played else None
+    squads = players.Model(played, today) if played or upcoming else None
     model = fit(history, today, previous)
     matches = []
     for m in next_round(fixtures, results, today, league):
@@ -409,9 +409,9 @@ def render(league, today, warning=""):
     try:
         matches, updated, odds = predictions(league, today)
         warning = " ".join(filter(None, (warning, odds_warning(odds, league))))
-        return page.page(matches, updated, warning)
+        return page.page(league, matches, updated, warning)
     except Exception as e:  # show any data problem on the page
-        return page.error(repr(e), warning)
+        return page.error(league, repr(e), warning)
 
 
 def download(url, path, check):
@@ -476,16 +476,25 @@ def build_site(warning):
     warning = " ".join(filter(None, (warning, odds_warning(odds, SERIE_A))))
     site = Path(__file__).parent / "site"
     site.mkdir(exist_ok=True)
-    (site / "index.html").write_text(page.page(matches, updated, warning, datetime.now()), encoding="utf-8")
+    (site / "index.html").write_text(page.page(SERIE_A, matches, updated, warning, datetime.now()), encoding="utf-8")
+
+
+HOMES = {"/" if x is SERIE_A else f"/{x.slug}/": x for x in leagues.LEAGUES}
 
 
 class Handler(BaseHTTPRequestHandler):
-    warning = ""
+    warnings = {}
+
+    def redirect(self, status, path):
+        self.send_response(status)
+        self.send_header("Location", path)
+        self.end_headers()
 
     def do_GET(self):
-        if self.path != "/":
-            return self.send_error(404)
-        body = render(SERIE_A, date.today(), Handler.warning).encode()
+        league = HOMES.get(self.path)
+        if not league:
+            return self.redirect(301, self.path + "/") if self.path + "/" in HOMES else self.send_error(404)
+        body = render(league, date.today(), Handler.warnings.get(league.slug, "")).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -493,12 +502,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path != "/refresh":
+        home = self.path.removesuffix("refresh")
+        if home == self.path or home not in HOMES:
             return self.send_error(404)
-        Handler.warning = refresh()[SERIE_A.slug]
-        self.send_response(303)
-        self.send_header("Location", "/")
-        self.end_headers()
+        Handler.warnings = refresh()
+        self.redirect(303, home)
 
 
 def backtest(results, history, previous, warmup=50, played=()):
@@ -693,14 +701,29 @@ def self_test():
 
     table = squad_table(squad, {"status": "predicted", "referee": 1, "referee_name": None, "out": {},
                                 "lineups": {"home": [{"id": 1, "name": "<b>x"}], "away": []}}, "Inter", "Monza")
-    shown = page.page([{"round": "Matchday 3", "home": "Inter", "away": "Monza", "kickoff": kickoff,
-                        "date": kickoff.date(), "own": probabilities(2, 1), "odds": None,
+    shown = page.page(leagues.SERIE_A, [{"round": "Matchday 3", "home": "Inter", "away": "Monza", "kickoff": kickoff,
+                        "date": kickoff.date(), "own": probabilities(2, 1), "odds": None, "odds_source": None,
                         "shown": probabilities(2, 1), "corners": 9, "yellows": 4,
                         "averages": (None, None), "squads": table}], today)
     assert "&lt;b&gt;x" in shown and "<b>x" not in shown and "Round 3" in shown
     assert "class=pitch" not in shown  # no formation: only the table
-    public = page.page([], today, built=datetime(2027, 1, 2, 9, 5))
-    assert "Updated 2 January, 09:05" in public and "/refresh" not in public and "/refresh" in shown
+    public = page.page(leagues.SERIE_A, [], today, built=datetime(2027, 1, 2, 9, 5))
+    assert "Updated 2 January, 09:05" in public and "Refresh data" not in public and "Refresh data" in shown
+    assert "href='./' aria-current=page>Serie A" in page.nav(leagues.SERIE_A)
+    assert "href='premier-league/'>Premier League" in page.nav(leagues.SERIE_A)
+    assert "href='../'>Serie A" in page.nav(england) and "href='../la-liga/'>La Liga" in page.nav(england)
+    assert "<title>Premier League predictor" in page.page(england, [], today)
+    one = {"round": "Matchday 3", "home": "Inter", "away": "Monza", "kickoff": None, "date": kickoff.date(),
+           "own": probabilities(2, 1), "shown": probabilities(2, 1), "corners": 9, "yellows": 4,
+           "averages": (None, None), "squads": None, "odds": None}
+    assert "Figures from early bookmaker odds, which can still move." in page.match({**one, "odds_source": "early"})
+    assert "Figures from bookmaker odds (average)." in page.match({**one, "odds_source": "average"})
+
+    # before any history is downloaded, lineups still show, without figures
+    bare = squad_table(players.Model([], today), {"status": "predicted", "referee": None, "referee_name": None, "out": {},
+                       "lineups": {"home": [{"id": 1, "name": "Kane"}], "away": []}}, "Inter", "Monza")
+    drawn = page.lineups({"home": "Inter", "away": "Monza", "squads": bare})
+    assert "Kane" in drawn and "<td>–</td></tr>" in drawn and "%" not in drawn
 
     # lines run from the team's left to its right, whatever order the source lists them in
     def eleven(names, roles):
@@ -745,6 +768,6 @@ if __name__ == "__main__":
         backtest(results, history, previous, played=player_data(league)[0] if league.use_value else ())
         backtest_past(league)
     else:
-        Handler.warning = refresh()[SERIE_A.slug]
+        Handler.warnings = refresh()
         print(f"Open http://127.0.0.1:{PORT}  (Ctrl+C to stop)")
         HTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
