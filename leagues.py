@@ -86,9 +86,9 @@ F1_BSD = {
 # page order
 LEAGUES = [
     League("serie-a", "Serie A", "I1", "it.1", 4, I1, I1_BSD),
-    League("premier-league", "Premier League", "E0", "en.1", 1, E0, E0_BSD, use_xg=False, use_value=False),
-    League("la-liga", "La Liga", "SP1", "es.1", 3, SP1, SP1_BSD, use_xg=False, use_value=False),
-    League("bundesliga", "Bundesliga", "D1", "de.1", 5, D1, D1_BSD, use_xg=False, use_value=False),
+    League("premier-league", "Premier League", "E0", "en.1", 1, E0, E0_BSD, use_value=False),
+    League("la-liga", "La Liga", "SP1", "es.1", 3, SP1, SP1_BSD),
+    League("bundesliga", "Bundesliga", "D1", "de.1", 5, D1, D1_BSD, use_value=False),
     League("ligue-1", "Ligue 1", "F1", "fr.1", 6, F1, F1_BSD, use_xg=False, use_value=False),
 ]
 SERIE_A = LEAGUES[0]

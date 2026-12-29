@@ -299,7 +299,9 @@ class Model:
                 if r.get("value"):
                     self.values[r["id"]] = r["value"]  # matches come oldest first
             for side in (m["home"], m["away"]):
-                self.lineups[side].append([r["id"] for r in m["rows"] if r["team"] == side and r["start"]])
+                xi = [r["id"] for r in m["rows"] if r["team"] == side and r["start"]]
+                if xi:  # BSD has a few matches without player figures
+                    self.lineups[side].append(xi)
             w = 0.5 ** (age / settings["half_life"])
             cards = sum(r["yellow"] for r in m["rows"])
             total["matches"] += w

@@ -1,6 +1,7 @@
 """Serie A predictor. Run `python app.py`, open http://127.0.0.1:8765 (`--test`, `--backtest`, `--record`, `--score`, `--site`)."""
 import csv, io, itertools, json, math, os, sys, tempfile, urllib.error, urllib.request
 from collections import defaultdict
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -602,6 +603,49 @@ def backtest(results, history, previous, warmup=50, played=()):
         print(f"{name:12}{hits / n:8.0%}{brier / n:8.3f}{loss / n:10.3f}{over / n:10.0%}")
 
 
+VERSIONS = {"neither": (False, False), "xG": (True, False), "value": (False, True), "both": (True, True)}
+
+
+def difference(losses, base):
+    """(mean, 95% half-width) of the per-match differences in log loss."""
+    gaps = [a - b for a, b in zip(losses, base)]
+    mean = sum(gaps) / len(gaps)
+    variance = sum((g - mean) ** 2 for g in gaps) / (len(gaps) - 1)
+    return mean, 1.96 * math.sqrt(variance / len(gaps))
+
+
+def compare(league):
+    """Log loss with and without xG and squad value, on the same matches: two past seasons and this one."""
+    current, played = season(league), player_data(league)[0]
+    losses, squads = {name: [] for name in VERSIONS}, {}
+    for xg in (False, True):
+        seasons = [parse_results(read(league, f"past_{code(y)}.csv"), xg=False) for y in range(current - 4, current)]
+        seasons.append(parse_results(read(league, files(current)[0])))
+        add_xg(replace(league, use_xg=xg), seasons, current - 4)
+        for i in (2, 3, 4):
+            history = [r for s in seasons[:i + 1] for r in s]
+            previous, models = {r["HomeTeam"] for r in seasons[i - 1]}, {}
+            for r in seasons[i]:
+                if not market(r):
+                    continue
+                day, home, away = r["date"], r["HomeTeam"], r["AwayTeam"]
+                if day not in models:
+                    models[day] = fit(history, day, previous)
+                if day not in squads:
+                    squads[day] = players.Model(played, day)
+                actual = 0 if r["FTHG"] > r["FTAG"] else 1 if r["FTHG"] == r["FTAG"] else 2
+                for name, (with_xg, with_value) in VERSIONS.items():
+                    if with_xg == xg:
+                        p = probabilities(*model_goals(models[day], squads[day] if with_value else None, home, away))
+                        losses[name].append(-math.log(max((p["home"], p["draw"], p["away"])[actual], 1e-9)))
+    n = len(losses["neither"])
+    print(f"\n{league.title}: {n} matches, seasons {code(current - 2)} to {code(current)}")
+    for name, values in losses.items():
+        mean, half = difference(values, losses["neither"])
+        gap = "" if name == "neither" else f"  vs neither {mean:+.4f} (95%: {mean - half:+.4f} to {mean + half:+.4f})"
+        print(f"{name:8} log loss {sum(values) / n:.4f}{gap}")
+
+
 def backtest_past(league):
     """The two seasons before this one, which were not used to choose the model settings."""
     seasons = []
@@ -761,6 +805,8 @@ def self_test():
     assert england.team("Wolverhampton") == "Wolves" and england.team("Arsenal") == "Arsenal"
     assert results_url(england, 2026).endswith("/2627/E0.csv") and fixtures_url(england, 2027).endswith("/2027-28/en.1.json")
     check_new_season()
+    mean, half = difference([1.0, 0.8, 1.0, 0.8], [1.0] * 4)
+    assert abs(mean + 0.1) < 1e-9 and 0 < half < 0.2
 
     # an awarded match has a score but no shots: skipped. A blank xG alone keeps the match.
     awarded = "I1,02/09/2026,Roma,Monza,0,2" + "," * 10
@@ -785,6 +831,11 @@ def self_test():
     squad = players.Model(played, today)
     assert 0 < squad.card_chance(0, "Monza", 1) < squad.card_chance(1, "Monza", 1) < 1
     assert abs(squad.player(1)["shots"] - 1) < 1e-9 and squad.player(99) is None
+
+    # a match BSD has without player figures is no lineup at all
+    empty = players.Model([{"date": f"2026-09-0{d}", "home": "Inter", "away": "Monza", "referee": 1, "rows": []}
+                           for d in range(1, 6)], today)
+    assert empty.value_edge("Inter", "Monza") == 0
 
     # a dearer XI raises its side's expected goals; unknown teams change nothing
     lineups = [{"date": f"2026-09-0{d}", "home": "Inter", "away": "Monza", "referee": 1, "rows": [
@@ -912,6 +963,7 @@ if __name__ == "__main__":
         results, history, previous = load(league)
         backtest(results, history, previous, played=player_data(league)[0] if league.use_value else ())
         backtest_past(league)
+        compare(league)
     else:
         Handler.warnings = refresh()
         print(f"Open http://127.0.0.1:{PORT}  (Ctrl+C to stop)")
