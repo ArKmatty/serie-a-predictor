@@ -68,6 +68,8 @@ Other leagues, without xG and value, seasons 2024-25 and 2025-26 together: the m
 
 Ligue 1 is not tested yet and uses neither. The choice was made on these same matches, so it flatters the model a little. Only Serie A (both) and the Bundesliga (xG) have gains clearly above chance.
 
+**Mixing the model into the odds** (`python tools/test_mix.py`, 29 December 2026, 3,519 matches, four leagues): the best mix, about 20% model, lowered log loss by 0.0006 against average odds, with a 95% range of -0.0017 to +0.0005, and was worse in the Bundesliga. Not proven, so the page shows the odds unmixed.
+
 ### Yellow card chance
 Based on the player's cards and fouls since 2024-25, the referee and the opponent. Settings chosen on Aug 2025 to mid Jan 2026, then tested on 7,524 later starts:
 

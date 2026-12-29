@@ -332,7 +332,7 @@ def predictions(league, today):
         matches.append({
             "round": m["round"], "home": home, "away": away, "kickoff": kickoff,
             "date": kickoff.date() if kickoff else date.fromisoformat(m["date"]),
-            "own": own, "odds": quoted, "early": early, "shown": from_market(*used) if used else own,
+            "own": own, "odds": quoted, "early": early, "fetched": (info or {}).get("fetched"), "shown": from_market(*used) if used else own,
             "odds_source": "average" if quoted else "early" if early else None,
             "corners": expected_count(history, today, home, away, "HC", "AC"),
             "yellows": expected_count(history, today, home, away, "HY", "AY"),
@@ -366,7 +366,8 @@ def squad_table(model, info, home, away):
 
 LOG_FIELDS = ["league", "kickoff", "home", "away", "updated", "home_p", "draw_p", "away_p", "over_p",
               "odds_home", "odds_draw", "odds_away", "odds_over",  # football-data only
-              "early_home", "early_draw", "early_away", "early_over"]  # first BSD odds seen
+              "early_home", "early_draw", "early_away", "early_over",  # first BSD odds seen
+              "last_home", "last_draw", "last_away", "last_over", "last_at"]  # latest before kick-off
 
 
 def log_key(slug, kickoff, home, away):
@@ -400,10 +401,13 @@ def record(league, matches, now=None):
             continue
         key = log_key(league.slug, kickoff.isoformat(), m["home"], m["away"])
         own = m["own"]
-        first = [log.get(key, {}).get(c) for c in LOG_FIELDS[-4:]]
+        old = log.get(key, {})
+        first, last = ([old.get(f"{kind}_{c}") for c in ("home", "draw", "away", "over")] for kind in ("early", "last"))
         row = [league.slug, kickoff.isoformat(), m["home"], m["away"], now.isoformat(timespec="seconds")]
         row += [f"{own[k]:.4f}" for k in ("home", "draw", "away", "over")]
-        row += cells(m["odds"]) + (first if first[0] else cells(m.get("early")))
+        quote = m.get("early")
+        row += cells(m["odds"]) + (first if first[0] else cells(quote))
+        row += [*cells(quote), m.get("fetched") or ""] if quote else [*(v or "" for v in last), old.get("last_at") or ""]
         log[key] = dict(zip(LOG_FIELDS, row))
     temporary = DATA / (FORECASTS + ".tmp")
     with temporary.open("w", newline="", encoding="utf-8") as f:
@@ -432,7 +436,7 @@ def score_log(results_by_slug):
         rows = [(row, finished[home, away]) for (slug, year, home, away), row in log.items()
                 if slug == league.slug and (home, away) in finished and year == season_of(finished[home, away]["date"])]
         lines = []
-        for column, name in (("odds", "bookmakers"), ("early", "early odds")):
+        for column, name in (("odds", "bookmakers"), ("early", "early odds"), ("last", "last odds")):
             both = [x for x in rows if x[0].get(f"{column}_home")]
             if both:
                 lines += [f"{len(both)} matches with a forecast and {name} saved before kick-off",
@@ -888,6 +892,13 @@ def self_test():
     record(england, [{**arsenal, "early": ([0.6, 0.2, 0.2], 0.5)}], kickoff.replace(day=1))
     assert read_log()["serie-a", 2026, "Inter", "Monza"]["home_p"] == "0.7000"
     assert read_log()["premier-league", 2026, "Arsenal", "Everton"]["early_home"] == "0.5000"
+    # the latest odds before kick-off follow along, with the time they were fetched
+    row = read_log()["premier-league", 2026, "Arsenal", "Everton"]
+    assert row["last_home"] == "0.6000" and row["last_at"] == ""
+    record(england, [{**arsenal, "early": ([0.7, 0.2, 0.1], 0.5), "fetched": "T1"}], kickoff.replace(day=1))
+    record(england, [{**arsenal, "early": None}], kickoff.replace(day=1))  # odds gone: keep what we had
+    row = read_log()["premier-league", 2026, "Arsenal", "Everton"]
+    assert (row["early_home"], row["last_home"], row["last_at"]) == ("0.5000", "0.7000", "T1")
     DATA = real
 
     table = squad_table(squad, {"status": "predicted", "referee": 1, "referee_name": None, "out": {},
