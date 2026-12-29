@@ -18,8 +18,8 @@ Open http://127.0.0.1:8765. **Refresh data** downloads the latest files (also do
 - `python app.py --record`: refresh and save forecasts without opening the page
 - `python app.py --score`: how saved forecasts did against the odds
 
-## Daily task
-The Windows task **SerieA forecasts** runs `app.py --record` every day at 11:00 (or when the PC is next on) and writes the outcome to `data/record.log`. If you move the folder, the task stops working. To remove it, in PowerShell: `Unregister-ScheduledTask -TaskName 'SerieA forecasts'`
+## Hourly task
+The Windows task **SerieA forecasts** runs `app.py --record` every hour while the PC is on and writes the outcome to `data/record.log`. If you move the folder, the task stops working. To remove it, in PowerShell: `Unregister-ScheduledTask -TaskName 'SerieA forecasts'`
 
 ## Public page
 GitHub Actions (`.github/workflows/page.yml`) rebuilds a copy of the page on a schedule and publishes it with GitHub Pages. The BSD key is the repository secret `BSD_KEY`. A league that fails keeps its last good page; if all fail, nothing new is published. GitHub pauses the schedule after 60 days without a commit: turn it back on in the Actions tab.
