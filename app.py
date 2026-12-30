@@ -3,6 +3,7 @@ import csv, io, itertools, json, math, os, sys, tempfile, urllib.error, urllib.r
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
+from typing import NamedTuple
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -56,6 +57,8 @@ SOT_SHARE = 0.25         # how much shots on target count against actual goals
 # Chosen on 4,257 matches of the five leagues, 2024-25 to 30 December 2026.
 ODDS_SHARE = 0.7         # how much a past match's odds count against what happened in it
 FIT_HALF_LIFE = 75       # HALF_LIFE for team strengths; corners and cards keep the longer one
+BIAS_SHARE = 0.5         # how much of a team's recent disagreement with the odds is corrected
+BIAS_GAMES = 5
 PROMOTED = (0.8, 1.3)    # starting attack and defence of a promoted team (1 = average)
 LOW_SCORE = -0.12        # Dixon-Coles correction for 0-0, 1-0, 0-1, 1-1
 TOTAL_PULL = 0.4         # how far expected total goals are pulled to the league average
@@ -212,6 +215,48 @@ def model_goals(model, squads, home, away, info=None, strength=SERIE_A.value_str
     return lh * tilt, la / tilt
 
 
+def team_bias(gaps):
+    """Recent average gap of a team, shrunk towards none while there are few."""
+    recent = gaps[-BIAS_GAMES:]
+    return sum(recent) / (len(recent) + 2)
+
+
+class Forecast(NamedTuple):
+    model: tuple
+    squads: object   # players.Model, or None without player data
+    bias: dict       # team -> correction, in log terms of home/away goals
+    strength: float
+
+    def goals(self, home, away, info=None):
+        lh, la = model_goals(self.model, self.squads, home, away, info, self.strength)
+        tilt = math.exp(BIAS_SHARE * (self.bias.get(home, 0) - self.bias.get(away, 0)) / 2)
+        return lh * tilt, la / tilt
+
+
+def corrections(rows, plain, seen):
+    """{team: correction} from its last matches with odds in `rows`.
+
+    plain(day) is the uncorrected Forecast as it stood that day; `seen` keeps gaps already worked out.
+    """
+    games = defaultdict(list)
+    for r in rows:
+        if market(r):
+            games[r["HomeTeam"]].append((1, r))
+            games[r["AwayTeam"]].append((-1, r))
+
+    def gap(r):
+        """How much stronger the odds rated the home side than the model did."""
+        key = r["date"], r["HomeTeam"], r["AwayTeam"]
+        if key not in seen:
+            result, over = market(r)
+            theirs = market_goals(result[0], result[1], over)
+            mine = plain(r["date"]).goals(r["HomeTeam"], r["AwayTeam"])
+            seen[key] = math.log(theirs[0] / theirs[1]) - math.log(mine[0] / mine[1])
+        return seen[key]
+
+    return {t: team_bias([sign * gap(r) for sign, r in mine[-BIAS_GAMES:]]) for t, mine in games.items()}
+
+
 def score_grid(lh, la):
     def poisson(lam):
         return [math.exp(-lam) * lam ** k / math.factorial(k) for k in range(11)]
@@ -328,21 +373,43 @@ def add_xg(league, seasons, first_year):
                 r["xg"] = xg
 
 
+def forecast(league, today):
+    """The match model as of `today`, worked out again only when the league's data files change."""
+    folder = league.folder(DATA)
+    paths = [*folder.glob("results_*.csv"), *folder.glob("past_*.csv"), *players.cache(league).glob("*.json")]
+    return cached_forecast(league, today, tuple(sorted((str(p), p.stat().st_mtime_ns) for p in paths)))
+
+
+@lru_cache(maxsize=16)
+def cached_forecast(league, today, stamp):
+    results, history, previous = load(league)
+    played, upcoming = player_data(league)
+
+    @lru_cache(maxsize=None)
+    def plain(day):
+        return Forecast(fit(history, day, previous, league.xg_share),
+                        players.Model(played, day) if played else None, {}, league.value_strength)
+
+    squads = players.Model(played, today) if played or upcoming else None
+    bias = corrections([r for r in results if r["date"] < today], plain, {})
+    return Forecast(fit(history, today, previous, league.xg_share), squads, bias, league.value_strength)
+
+
 def predictions(league, today):
     """Everything the page and the forecast log need about the next round."""
-    results, history, previous = load(league)
+    results, history, _ = load(league)
     fixtures = json.loads(read(league, files(season(league))[1]))
     saved = DATA / "odds.csv"
     odds = parse_odds(saved.read_text(encoding="utf-8"), league) if saved.exists() else {}
-    played, upcoming = player_data(league)
-    squads = players.Model(played, today) if played or upcoming else None
-    model = fit(history, today, previous, league.xg_share)
+    upcoming = player_data(league)[1]
+    model = forecast(league, today)
+    squads = model.squads
     matches = []
     skipped = set()
     for m in next_round(fixtures, results, today, league, skipped):
         home, away = m["home"], m["away"]
         info = upcoming.get(f"{home}|{away}")
-        own = probabilities(*model_goals(model, squads, home, away, info, league.value_strength))
+        own = probabilities(*model.goals(home, away, info))
         quoted, early = odds.get((home, away)), early_market(info)
         used = quoted or early
         kickoff = datetime.fromisoformat(info["kickoff"]).astimezone() if info and info.get("kickoff") else None
@@ -598,7 +665,13 @@ class Handler(BaseHTTPRequestHandler):
 def backtest(league, results, history, previous, warmup=50, played=()):
     """Predict each match of `results` from earlier days only."""
     scores = {name: [0, 0.0, 0.0, 0] for name in ("model", "base rates", "bookmakers")}
-    n = 0
+    n, seen = 0, {}
+
+    @lru_cache(maxsize=None)
+    def plain(day):
+        return Forecast(fit(history, day, previous, league.xg_share),
+                        players.Model(played, day) if played else None, {}, league.value_strength)
+
     for i, r in enumerate(results):
         past = [x for x in history if x["date"] < r["date"]]
         quoted = market(r)
@@ -607,9 +680,8 @@ def backtest(league, results, history, previous, warmup=50, played=()):
         n += 1
         h, a = r["FTHG"], r["FTAG"]
         actual = 0 if h > a else 1 if h == a else 2
-        squads = players.Model(played, r["date"]) if played else None
-        p = probabilities(*model_goals(fit(history, r["date"], previous, league.xg_share), squads,
-                                        r["HomeTeam"], r["AwayTeam"], strength=league.value_strength))
+        bias = corrections([x for x in results if x["date"] < r["date"]], plain, seen)
+        p = probabilities(*plain(r["date"])._replace(bias=bias).goals(r["HomeTeam"], r["AwayTeam"]))
         base = [sum(test(x["FTHG"], x["FTAG"]) for x in past) / len(past)
                 for test in (lambda h, a: h > a, lambda h, a: h == a, lambda h, a: h < a, lambda h, a: h + a > 2)]
         for name, probs, over in (("model", [p["home"], p["draw"], p["away"]], p["over"]),
@@ -641,7 +713,8 @@ def difference(losses, base):
 def compare(league):
     """Log loss with and without xG and squad value, on the same matches: two past seasons and this one."""
     current, played = season(league), player_data(league)[0]
-    losses, squads = {name: [] for name in VERSIONS}, {}
+    losses = {name: [] for name in VERSIONS}
+    squads_at = lru_cache(maxsize=None)(lambda day: players.Model(played, day))
     seasons = [parse_results(read(league, f"past_{code(y)}.csv"), xg=False) for y in range(current - 4, current)]
     seasons.append(parse_results(read(league, files(current)[0])))
     add_xg(league, seasons, current - 4)
@@ -649,20 +722,20 @@ def compare(league):
         add_odds(rows)
     for i in (2, 3, 4):
         history = [r for s in seasons[:i + 1] for r in s]
-        previous, models = {r["HomeTeam"] for r in seasons[i - 1]}, {}
+        previous = {r["HomeTeam"] for r in seasons[i - 1]}
+        fits = lru_cache(maxsize=None)(
+            lambda day, with_xg, share: fit(history, day, previous, league.xg_share if with_xg else 0, share))
+        versions = {name: (lru_cache(maxsize=None)(
+            lambda day, v=v: Forecast(fits(day, v[0], v[2]), squads_at(day) if v[1] else None, {}, league.value_strength)), {})
+            for name, v in VERSIONS.items()}
         for r in seasons[i]:
             if not market(r):
                 continue
             day, home, away = r["date"], r["HomeTeam"], r["AwayTeam"]
-            if day not in models:
-                models[day] = {(xg, share): fit(history, day, previous, league.xg_share if xg else 0, share)
-                               for xg, share in {(v[0], v[2]) for v in VERSIONS.values()}}
-            if day not in squads:
-                squads[day] = players.Model(played, day)
+            earlier = [x for x in seasons[i] if x["date"] < day]
             actual = 0 if r["FTHG"] > r["FTAG"] else 1 if r["FTHG"] == r["FTAG"] else 2
-            for name, (with_xg, with_value, share) in VERSIONS.items():
-                p = probabilities(*model_goals(models[day][with_xg, share], squads[day] if with_value else None, home, away,
-                                               strength=league.value_strength))
+            for name, (plain, seen) in versions.items():
+                p = probabilities(*plain(day)._replace(bias=corrections(earlier, plain, seen)).goals(home, away))
                 losses[name].append(-math.log(max((p["home"], p["draw"], p["away"])[actual], 1e-9)))
     n = len(losses["neither"])
     print(f"\n{league.title}: {n} matches, seasons {code(current - 2)} to {code(current)}")
@@ -832,6 +905,11 @@ def self_test():
     same_day = {**results[-1], "date": today, "odds_goals": (9.0, 0.1)}
     assert fit(with_odds + [same_day], today, teams)[2:] == fit(with_odds, today, teams)[2:]
     assert weighted(results, today)[0][0] == 0.5 ** ((today - results[0]["date"]).days / 150)
+    assert team_bias([]) == 0 and abs(team_bias([0.7]) - 0.7 / 3) < 1e-9
+    assert abs(team_bias([9, 1, 1, 1, 1, 1]) - 5 / 7) < 1e-9
+    plain, tilted = Forecast(model, None, {}, 0.15), Forecast(model, None, {"Inter": 0.4}, 0.15)
+    assert plain.goals("Inter", "Monza") == expected_goals(model, "Inter", "Monza")
+    assert abs(tilted.goals("Inter", "Monza")[0] / plain.goals("Inter", "Monza")[0] - math.exp(0.1)) < 1e-9
     strong, weak = expected_goals(model, "Inter", "Monza")
     assert strong > weak
     fixtures = {"matches": [

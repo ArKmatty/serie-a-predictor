@@ -32,7 +32,7 @@ The next round as a pools slip: one row per match, by day and kick-off time, wit
 ## Where the numbers come from
 - **Bookmaker odds** (football-data average), when published.
 - **Before that, early odds from BSD,** which can still move. The first ones seen are saved, to compare with the model later. Their accuracy is not measured.
-- **Otherwise my model:** goals, shots on target and xG since 2024-25, mixed with the goals that each past match's closing odds implied (odds count 0.7), adjusted for opponent strength, a match counting half as much after 75 days, then tilted by the market value of each side's likely XI. A match's own odds are never used to predict it.
+- **Otherwise my model:** goals, shots on target and xG since 2024-25, mixed with the goals that each past match's closing odds implied (odds count 0.7), adjusted for opponent strength, a match counting half as much after 75 days, then tilted by the market value of each side's likely XI, and by half of how much the odds of its last 5 matches rated a team above or below the model. A match's own odds are never used to predict it.
 - **Corners and cards:** weighted team totals, pulled towards the league average.
 
 | Source | Used for |
@@ -42,30 +42,31 @@ The next round as a pools slip: one row per match, by day and kick-off time, wit
 | BSD, sports.bzzoiro.com | players, lineups, injuries, referees |
 
 ## Accuracy
-Serie A: `python app.py --backtest`, run 28 December 2026. Each match is predicted from earlier days only.
+Serie A: `python app.py --backtest`, run 30 December 2026. Each match is predicted from earlier days only.
 
 | | Matches | Model | Bookmakers |
 |---|---|---|---|
-| Correct result, 2026-27 | 110 | 57% | 60% |
-| Correct result, 2025-26 | 380 | 54% | 54% |
+| Correct result, 2026-27 | 110 | 58% | 60% |
+| Correct result, 2025-26 | 380 | 55% | 54% |
 | Correct result, 2024-25 | 380 | 54% | 53% |
-| Log loss, 2026-27 (lower is better) | 110 | 0.961 | 0.937 |
-| Log loss, 2025-26 | 380 | 0.988 | 0.980 |
-| Log loss, 2024-25 | 380 | 0.949 | 0.952 |
+| Log loss, 2026-27 (lower is better) | 110 | 0.950 | 0.937 |
+| Log loss, 2025-26 | 380 | 0.977 | 0.980 |
+| Log loss, 2024-25 | 380 | 0.946 | 0.952 |
 
 **Read with care:** the strength of the lineup-value tilt was chosen on these same seasons, so they flatter the model. The fair test is `--score`: forecasts saved before kick-off. Each run or refresh saves them to `data/forecasts.csv`; matches you never open the app before are not recorded.
 
 **Per league** (`--backtest <league>`, 30 December 2026, seasons 2024-25, 2025-26 and 2026-27 so far). Every league uses xG and squad value: Serie A counts xG for 0.25 and value at 0.3, the other four 0.5 and 0.15 (`leagues.py`). Log loss, lower is better. "Before" is the same model without past odds.
 
-| | Matches | Before | With past odds | Bookmakers |
-|---|---|---|---|---|
-| Serie A | 920 | 0.9635 | 0.9587 | 0.9599 |
-| Premier League | 930 | 1.0001 | 1.0035 | 1.0002 |
-| La Liga | 932 | 0.9617 | 0.9581 | 0.9515 |
-| Bundesliga | 737 | 0.9855 | 0.9779 | 0.9701 |
-| Ligue 1 | 738 | 0.9824 | 0.9749 | 0.9687 |
+| | Matches | Before | With past odds | And the correction | Bookmakers |
+|---|---|---|---|---|---|
+| Serie A | 920 | 0.9635 | 0.9587 | 0.9577 | 0.9599 |
+| Premier League | 930 | 1.0001 | 1.0035 | 1.0019 | 1.0002 |
+| La Liga | 932 | 0.9617 | 0.9581 | 0.9560 | 0.9515 |
+| Bundesliga | 737 | 0.9855 | 0.9779 | 0.9780 | 0.9701 |
+| Ligue 1 | 738 | 0.9824 | 0.9749 | 0.9725 | 0.9687 |
+| All | 4,257 | | | 0.9731 | 0.9702 |
 
-Past odds make the Premier League slightly worse. All leagues keep one setting, since choosing per league on the same matches would mostly fit chance. The settings were chosen partly on these matches, so they flatter the model a little.
+"The correction" shifts each team by half its recent average disagreement with the odds (share picked among four on these matches). The Premier League ends slightly worse than before both changes. All leagues keep one setting, since choosing per league on the same matches would mostly fit chance. The settings were chosen partly on these matches, so they flatter the model a little.
 
 **Mixing the model into the odds** (`python tools/test_mix.py`, 29 December 2026, 3,519 matches, four leagues): the best mix, about 20% model, lowered log loss by 0.0006 against average odds, with a 95% range of -0.0017 to +0.0005, and was worse in the Bundesliga. Not proven, so the page shows the odds unmixed.
 
