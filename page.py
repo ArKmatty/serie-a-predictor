@@ -5,9 +5,9 @@ from html import escape
 from leagues import LEAGUES, SERIE_A
 from season import zones
 
-TABS = ("round", "table")
-FOLDERS = {"round": "", "table": "table/"}
-TAB_NAMES = {"round": "Round", "table": "Table"}
+TABS = ("round", "table", "record")
+FOLDERS = {"round": "", "table": "table/", "record": "record/"}
+TAB_NAMES = {"round": "Round", "table": "Table", "record": "Track record"}
 
 STYLE = """
 :root{color-scheme:light dark;font-family:system-ui,sans-serif;line-height:1.45;
@@ -236,6 +236,33 @@ def table(league, data, warning="", built=None, lang="en"):
     content = (f"{note}<table class=standings><tr>{head}</tr>{body}</table><p><small>Teams level on points are split "
                f"by goal difference and goals, not head-to-head. Points deductions are not counted.</small></p>")
     return shell(league, "Table", (subtitle, content), warning, built, "table", lang)
+
+
+def record(league, rows, rates, warning="", built=None, lang="en"):
+    """How the forecasts saved before kick-off turned out."""
+    subtitle = f"<span class=dim>Finished matches with a forecast saved before kick-off: {len(rows)}.</span>"
+    content = "<p>The first results arrive after the next round.</p>"
+    if rows:
+        content = ""
+        if rates["matches"]:
+            lines = "".join(f"<tr><td class=left>{label}</td><td>{rates[key][0]:.0%}</td><td>{rates[key][1]:.3f}</td></tr>"
+                            for key, label in (("page", "This page"), ("model", "My model"), ("bookmakers", "Bookmakers")))
+            content = (f"<table class=standings><tr><th class=left>{rates['matches']} matches with odds</th>"
+                       f"<th>Correct</th><th>Log loss</th></tr>{lines}</table>"
+                       f"<p><small>Lower log loss is better. Where odds exist this page shows the bookmakers' figures, "
+                       f"so those two lines match.</small></p>")
+        if rates["matches"] < 50:
+            content += "<p>Too early to judge: fewer than 50 matches with odds.</p>"
+        body = ""
+        for r in rows:
+            pick = max(range(3), key=r["shown"].__getitem__)
+            verdict = "right" if pick == r["actual"] else "wrong"
+            body += (f"<tr><td class=left>{r['date'].day} {r['date']:%b}</td>"
+                     f"<td class=left>{escape(r['home'])} – {escape(r['away'])}</td><td>{r['score']}</td>"
+                     f"<td>{'1X2'[pick]} ({r['shown'][pick]:.0%})</td><td>{verdict}</td></tr>")
+        content += (f"<table class=standings><tr><th class=left>Date</th><th class=left>Match</th><th>Score</th>"
+                    f"<th>Predicted</th><th>Outcome</th></tr>{body}</table>")
+    return shell(league, "Track record", (subtitle, content), warning, built, "record", lang)
 
 
 def page(league, matches, updated, warning="", built=None, lang="en"):

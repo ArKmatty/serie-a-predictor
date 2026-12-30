@@ -548,6 +548,42 @@ def record(league, matches, now=None):
     temporary.replace(DATA / FORECASTS)
 
 
+def finished_rows(league, log, results):
+    """(saved row, result) for this league's forecasts whose match has been played."""
+    finished = {(season_of(r["date"]), r["HomeTeam"], r["AwayTeam"]): r for r in results}
+    return [(row, finished[year, home, away]) for (slug, year, home, away), row in log.items()
+            if slug == league.slug and (year, home, away) in finished]
+
+
+def track_record(league, log, results):
+    """Finished matches with a forecast saved before kick-off, newest first."""
+    def probabilities_of(row, kind, names=("home", "draw", "away")):
+        return [float(row[f"{kind}_{n}"]) for n in names] if row.get(f"{kind}_home") else None
+
+    out = []
+    for row, r in finished_rows(league, log, results):
+        h, a = int(r["FTHG"]), int(r["FTAG"])
+        model = [float(row[c]) for c in ("home_p", "draw_p", "away_p")]
+        bookmakers = probabilities_of(row, "odds") or probabilities_of(row, "last")
+        out.append({"date": r["date"], "home": r["HomeTeam"], "away": r["AwayTeam"], "score": f"{h}-{a}",
+                    "shown": bookmakers or model, "model": model, "bookmakers": bookmakers,
+                    "actual": 0 if h > a else 1 if h == a else 2})
+    return sorted(out, key=lambda x: x["date"], reverse=True)
+
+
+def rates(rows):
+    """(hit rate, log loss) of the page, the model and the bookmakers, on the matches that have odds."""
+    both = [r for r in rows if r["bookmakers"]]
+
+    def of(key):
+        if not both:
+            return None
+        hits = sum(max(range(3), key=r[key].__getitem__) == r["actual"] for r in both)
+        return hits / len(both), -sum(math.log(max(r[key][r["actual"]], 1e-9)) for r in both) / len(both)
+
+    return {"matches": len(both), "page": of("shown"), "model": of("model"), "bookmakers": of("bookmakers")}
+
+
 def tally(name, columns, rows):
     """One line: how often the favourite of these probabilities won, and their log loss."""
     hits, loss = 0, 0.0
@@ -563,9 +599,7 @@ def score_log(results_by_slug):
     """How the saved forecasts did against what happened, per league."""
     log, blocks = read_log(), []
     for league in leagues.LEAGUES:
-        finished = {(r["HomeTeam"], r["AwayTeam"]): r for r in results_by_slug.get(league.slug, [])}
-        rows = [(row, finished[home, away]) for (slug, year, home, away), row in log.items()
-                if slug == league.slug and (home, away) in finished and year == season_of(finished[home, away]["date"])]
+        rows = finished_rows(league, log, results_by_slug.get(league.slug, []))
         lines = []
         for column, name in (("odds", "bookmakers"), ("early", "early odds"), ("last", "last odds")):
             both = [x for x in rows if x[0].get(f"{column}_home")]
@@ -582,6 +616,9 @@ def draw(league, tab, today, warning="", built=None, lang="en"):
     """One page, for the local server and the public site. Raises on a data problem."""
     if tab == "table":
         return page.table(league, season_table(league, today), warning, built, lang)
+    if tab == "record":
+        rows = track_record(league, read_log(), load(league)[1])  # past seasons too: the record carries over
+        return page.record(league, rows, rates(rows), warning, built, lang)
     matches, updated, note = predictions(league, today)
     return page.page(league, matches, updated, " ".join(filter(None, (warning, note))), built, lang)
 
@@ -856,8 +893,8 @@ def check_cut_download():
 def check_site():
     """A league that fails keeps its last good page; only all of them failing stops the publish."""
     global DATA, SITE, predictions
-    global season_table
-    real = DATA, SITE, predictions, season_table
+    global season_table, load
+    real = DATA, SITE, predictions, season_table, load
     broken, broken_table = set(), set()
 
     def stub(league, today):
@@ -870,12 +907,18 @@ def check_site():
             raise KeyError("New Town FC")
         return {"table": [], "chances": None, "unknown": [], "updated": today}
 
+    def load_stub(league=SERIE_A):
+        if league.slug in broken:
+            raise KeyError("New Town FC")
+        return [], [], set()
+
     def built(slug, tab="round"):
         return (SITE / page.address(leagues.find(slug), tab) / "index.html").read_text(encoding="utf-8")
 
     with tempfile.TemporaryDirectory() as folder:
         try:
             DATA, SITE, predictions, season_table = Path(folder) / "data", Path(folder) / "site", stub, table_stub
+            load = load_stub
             DATA.mkdir()
             assert build_site({}) == [] and all(built(x.slug) for x in leagues.LEAGUES)
             good = built("la-liga")
@@ -899,7 +942,7 @@ def check_site():
             except RuntimeError:
                 pass
         finally:
-            DATA, SITE, predictions, season_table = real
+            DATA, SITE, predictions, season_table, load = real
 
 
 def check_new_season():
@@ -991,6 +1034,37 @@ def check_table_page():
     assert "Play-off" in page.table(leagues.find("bundesliga"), data(18))
     without = page.table(SERIE_A, data(20, chances=False))
     assert "Inter" in without and "Nuova &lt;b&gt;" in without and "61%" not in without
+
+
+def check_track_record():
+    def saved(home, away, **odds):
+        row = {"league": "serie-a", "home": home, "away": away, "home_p": "0.2", "draw_p": "0.3", "away_p": "0.5"}
+        return log_key("serie-a", "2027-01-02T12:00:00+00:00", home, away), {**row, **odds}
+
+    def played(day, home, away, hg, ag):
+        return {"date": day, "HomeTeam": home, "AwayTeam": away, "FTHG": float(hg), "FTAG": float(ag)}
+
+    football = {"odds_home": "0.6", "odds_draw": "0.25", "odds_away": "0.15"}
+    last = {"last_home": "0.1", "last_draw": "0.2", "last_away": "0.7"}
+    log = dict([saved("Inter", "Monza", **football, **last), saved("Roma", "Como", **last),
+                saved("Lazio", "Genoa", **football), saved("Bari", "Pisa")])
+    results = [played(date(2025, 9, 1), "Lazio", "Genoa", 1, 0),  # last season's meeting
+               played(date(2027, 1, 2), "Inter", "Monza", 2, 0), played(date(2027, 1, 3), "Roma", "Como", 1, 1)]
+    rows = track_record(SERIE_A, log, results)
+    assert [r["home"] for r in rows] == ["Roma", "Inter"] and rows[0]["score"] == "1-1" and rows[0]["actual"] == 1
+    assert rows[1]["shown"] == [0.6, 0.25, 0.15] and rows[0]["shown"] == [0.1, 0.2, 0.7]
+    assert rows[1]["model"] == [0.2, 0.3, 0.5]
+    bare = track_record(SERIE_A, log, results + [played(date(2027, 1, 4), "Bari", "Pisa", 0, 1)])
+    assert bare[0]["bookmakers"] is None and bare[0]["shown"] == bare[0]["model"]
+    stats = rates(bare)
+    assert stats["matches"] == 2 and stats["page"] == stats["bookmakers"] and stats["model"] != stats["page"]
+    assert stats["page"][0] == 0.5 and rates([bare[0]])["page"] is None
+
+    assert "The first results arrive after the next round." in page.record(SERIE_A, [], rates([]))
+    named = [{**rows[0], "home": "<b>"}]
+    shown = page.record(SERIE_A, named * 49, rates(named * 49))
+    assert "&lt;b&gt;" in shown and "<b> –" not in shown and "Too early to judge" in shown
+    assert "Too early to judge" not in page.record(SERIE_A, named * 50, rates(named * 50))
 
 
 def self_test():
@@ -1171,6 +1245,7 @@ def self_test():
     assert page.link("", "") == "./" and page.link("premier-league/table/", "") == "../../"
     assert page.link("premier-league/table/", "la-liga/table/") == "../../la-liga/table/"
     check_table_page()
+    check_track_record()
 
     # before any history is downloaded, lineups still show, without figures
     bare = squad_table(players.Model([], today), {"status": "predicted", "referee": None, "referee_name": None, "out": {},
