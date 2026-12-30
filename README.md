@@ -32,7 +32,7 @@ The next round as a pools slip: one row per match, by day and kick-off time, wit
 ## Where the numbers come from
 - **Bookmaker odds** (football-data average), when published.
 - **Before that, early odds from BSD,** which can still move. The first ones seen are saved, to compare with the model later. Their accuracy is not measured.
-- **Otherwise my model:** goals, shots on target and xG since 2024-25, adjusted for opponent strength, recent matches counting more, then tilted by the market value of each side's likely XI. Which of xG and the value tilt a league uses is shown under Accuracy; each league learns from its own matches.
+- **Otherwise my model:** goals, shots on target and xG since 2024-25, mixed with the goals that each past match's closing odds implied (odds count 0.7), adjusted for opponent strength, a match counting half as much after 75 days, then tilted by the market value of each side's likely XI. A match's own odds are never used to predict it.
 - **Corners and cards:** weighted team totals, pulled towards the league average.
 
 | Source | Used for |
@@ -55,19 +55,17 @@ Serie A: `python app.py --backtest`, run 28 December 2026. Each match is predict
 
 **Read with care:** the strength of the lineup-value tilt was chosen on these same seasons, so they flatter the model. The fair test is `--score`: forecasts saved before kick-off. Each run or refresh saves them to `data/forecasts.csv`; matches you never open the app before are not recorded.
 
-Other leagues, without xG and value, seasons 2024-25 and 2025-26 together: the model's log loss is above the bookmakers' by 0.005 (Premier League), 0.021 (La Liga), 0.027 (Bundesliga) and 0.023 (Ligue 1). Serie A's own gap without them is 0.021.
+**Per league** (`--backtest <league>`, 30 December 2026, seasons 2024-25, 2025-26 and 2026-27 so far). Every league uses xG and squad value: Serie A counts xG for 0.25 and value at 0.3, the other four 0.5 and 0.15 (`leagues.py`). Log loss, lower is better. "Before" is the same model without past odds.
 
-**xG and squad value per league** (`--backtest <league>`, run 30 December 2026, seasons 2024-25, 2025-26 and 2026-27 so far). Every league uses both. Serie A counts xG for 0.25 and squad value at 0.3; the other four use 0.5 and 0.15 (`leagues.py`). Log loss, lower is better; in brackets the 95% range of the change from "neither" to "both".
-
-| | Matches | Neither | Both, as used | Bookmakers' odds beat it? |
+| | Matches | Before | With past odds | Bookmakers |
 |---|---|---|---|---|
-| Serie A | 920 | 0.9795 | 0.9635 (-0.028 to -0.004) | yes |
-| Premier League | 930 | 1.0032 | 1.0001 (-0.009 to +0.003) | barely |
-| La Liga | 932 | 0.9745 | 0.9617 (-0.021 to -0.005) | yes |
-| Bundesliga | 737 | 0.9967 | 0.9855 (-0.019 to -0.003) | yes |
-| Ligue 1 | 738 | 0.9920 | 0.9824 (-0.018 to -0.002) | yes |
+| Serie A | 920 | 0.9635 | 0.9587 | 0.9599 |
+| Premier League | 930 | 1.0001 | 1.0035 | 1.0002 |
+| La Liga | 932 | 0.9617 | 0.9581 | 0.9515 |
+| Bundesliga | 737 | 0.9855 | 0.9779 | 0.9701 |
+| Ligue 1 | 738 | 0.9824 | 0.9749 | 0.9687 |
 
-The settings were chosen on these same matches, so they flatter the model a little.
+Past odds make the Premier League slightly worse. All leagues keep one setting, since choosing per league on the same matches would mostly fit chance. The settings were chosen partly on these matches, so they flatter the model a little.
 
 **Mixing the model into the odds** (`python tools/test_mix.py`, 29 December 2026, 3,519 matches, four leagues): the best mix, about 20% model, lowered log loss by 0.0006 against average odds, with a 95% range of -0.0017 to +0.0005, and was worse in the Bundesliga. Not proven, so the page shows the odds unmixed.
 

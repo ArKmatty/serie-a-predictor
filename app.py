@@ -53,6 +53,9 @@ STATS = [("Goals", "FTHG", "FTAG"), ("xG", "HxG", "AxG"), ("Shots", "HS", "AS"),
 HALF_LIFE = 150          # days until a match counts half as much
 PRIOR = 2                # matches' worth of "average team" mixed into every strength
 SOT_SHARE = 0.25         # how much shots on target count against actual goals
+# Chosen on 4,257 matches of the five leagues, 2024-25 to 30 December 2026.
+ODDS_SHARE = 0.7         # how much a past match's odds count against what happened in it
+FIT_HALF_LIFE = 75       # HALF_LIFE for team strengths; corners and cards keep the longer one
 PROMOTED = (0.8, 1.3)    # starting attack and defence of a promoted team (1 = average)
 LOW_SCORE = -0.12        # Dixon-Coles correction for 0-0, 1-0, 0-1, 1-1
 TOTAL_PULL = 0.4         # how far expected total goals are pulled to the league average
@@ -151,14 +154,14 @@ def next_round(fixtures, results, today, league, skipped=None):
     return [m for m in upcoming if m["date"] <= last]
 
 
-def weighted(history, day):
+def weighted(history, day, half_life=HALF_LIFE):
     """(weight, match) for matches before `day`, newer ones counting more."""
-    return [(0.5 ** ((day - r["date"]).days / HALF_LIFE), r) for r in history if 0 < (day - r["date"]).days < 800]
+    return [(0.5 ** ((day - r["date"]).days / half_life), r) for r in history if 0 < (day - r["date"]).days < 800]
 
 
-def fit(history, day, previous, xg_share=SERIE_A.xg_share):
+def fit(history, day, previous, xg_share=SERIE_A.xg_share, odds_share=ODDS_SHARE):
     """Opponent-adjusted attack and defence strength of every team. `previous` = last season's teams."""
-    past = weighted(history, day)
+    past = weighted(history, day, FIT_HALF_LIFE)
     conversion = sum(r["FTHG"] + r["FTAG"] for _, r in past) / sum(r["HST"] + r["AST"] for _, r in past)
     games = []
     for w, r in past:
@@ -166,6 +169,8 @@ def fit(history, day, previous, xg_share=SERIE_A.xg_share):
         if "xg" in r:
             goals = tuple((1 - xg_share) * g + xg_share * x for g, x in zip(goals, r["xg"]))
         vh, va = ((1 - SOT_SHARE) * g + SOT_SHARE * conversion * r[t] for g, t in zip(goals, ("HST", "AST")))
+        if "odds_goals" in r:
+            vh, va = ((1 - odds_share) * v + odds_share * o for v, o in zip((vh, va), r["odds_goals"]))
         games.append((w, r["HomeTeam"], r["AwayTeam"], vh, va))
     total = sum(g[0] for g in games)
     avg_home = sum(w * vh for w, _, _, vh, _ in games) / total
@@ -244,10 +249,26 @@ def market_table():
     return table
 
 
+@lru_cache(maxsize=None)
+def market_goals(home_p, draw_p, over_p):
+    """The expected goals whose probabilities are closest to these."""
+    target = (home_p, draw_p, over_p)
+    return min(market_table(), key=lambda row: sum((x - y) ** 2 for x, y in zip(row, target)))[3:]
+
+
+def add_odds(rows):
+    """Expected goals implied by each match's closing odds, else by the earlier ones."""
+    for r in rows:
+        result = implied(r, ("AvgCH", "AvgCD", "AvgCA"))
+        goals = implied(r, ("AvgC>2.5", "AvgC<2.5"))
+        quoted = (result, goals[0]) if result and goals else market(r)
+        if quoted:
+            r["odds_goals"] = market_goals(quoted[0][0], quoted[0][1], quoted[1])
+
+
 def from_market(result, over):
     """Bookmaker probabilities, plus both-score and likely scores from the goals that reproduce them."""
-    target = (result[0], result[1], over)
-    lh, la = min(market_table(), key=lambda row: sum((x - y) ** 2 for x, y in zip(row, target)))[3:]
+    lh, la = market_goals(result[0], result[1], over)
     return {**probabilities(lh, la), "home": result[0], "draw": result[1], "away": result[2], "over": over}
 
 
@@ -288,6 +309,8 @@ def load(league=SERIE_A):
     past = [parse_results(read(league, f"past_{code(y)}.csv"), xg=False) for y in (year - 2, year - 1)]
     previous = {r["HomeTeam"] for r in past[-1]}
     add_xg(league, past + [results], year - 2)
+    for rows in past + [results]:
+        add_odds(rows)
     return results, [r for s in past for r in s] + results, previous
 
 
@@ -602,7 +625,9 @@ def backtest(league, results, history, previous, warmup=50, played=()):
         print(f"{name:12}{hits / n:8.0%}{brier / n:8.3f}{loss / n:10.3f}{over / n:10.0%}")
 
 
-VERSIONS = {"neither": (False, False), "xG": (True, False), "value": (False, True), "both": (True, True)}
+# name -> (with xG, with squad value, share of past odds)
+VERSIONS = {"neither": (False, False, ODDS_SHARE), "xG": (True, False, ODDS_SHARE), "value": (False, True, ODDS_SHARE),
+            "both": (True, True, ODDS_SHARE), "no odds": (True, True, 0)}
 
 
 def difference(losses, base):
@@ -620,6 +645,8 @@ def compare(league):
     seasons = [parse_results(read(league, f"past_{code(y)}.csv"), xg=False) for y in range(current - 4, current)]
     seasons.append(parse_results(read(league, files(current)[0])))
     add_xg(league, seasons, current - 4)
+    for rows in seasons:
+        add_odds(rows)
     for i in (2, 3, 4):
         history = [r for s in seasons[:i + 1] for r in s]
         previous, models = {r["HomeTeam"] for r in seasons[i - 1]}, {}
@@ -628,12 +655,13 @@ def compare(league):
                 continue
             day, home, away = r["date"], r["HomeTeam"], r["AwayTeam"]
             if day not in models:
-                models[day] = {xg: fit(history, day, previous, league.xg_share if xg else 0) for xg in (False, True)}
+                models[day] = {(xg, share): fit(history, day, previous, league.xg_share if xg else 0, share)
+                               for xg, share in {(v[0], v[2]) for v in VERSIONS.values()}}
             if day not in squads:
                 squads[day] = players.Model(played, day)
             actual = 0 if r["FTHG"] > r["FTAG"] else 1 if r["FTHG"] == r["FTAG"] else 2
-            for name, (with_xg, with_value) in VERSIONS.items():
-                p = probabilities(*model_goals(models[day][with_xg], squads[day] if with_value else None, home, away,
+            for name, (with_xg, with_value, share) in VERSIONS.items():
+                p = probabilities(*model_goals(models[day][with_xg, share], squads[day] if with_value else None, home, away,
                                                strength=league.value_strength))
                 losses[name].append(-math.log(max((p["home"], p["draw"], p["away"])[actual], 1e-9)))
     n = len(losses["neither"])
@@ -654,6 +682,8 @@ def backtest_past(league):
             download(results_url(league, year), saved, lambda t: parse_results(t, xg=False))
         seasons.append(parse_results(saved.read_text(encoding="utf-8"), xg=False))
     add_xg(league, seasons, current - 4)
+    for rows in seasons:
+        add_odds(rows)
     played = player_data(league)[0]
     for i in (2, 3):
         print(f"\nSeason {code(current - 4 + i)}")
@@ -790,6 +820,18 @@ def self_test():
     model = fit(results, today, {"Inter", "Monza"})
     with_xg = [{**r, "xg": (0.0, 5.0)} for r in results]
     assert fit(with_xg, today, {"Inter", "Monza"}, 0)[2] == model[2] != fit(with_xg, today, {"Inter", "Monza"}, 0.5)[2]
+    lh, la = market_goals(0.6, 0.25, 0.55)
+    assert lh > la and abs(probabilities(lh, la)["home"] - 0.6) < 0.03
+    priced = [{"AvgCH": "2", "AvgCD": "4", "AvgCA": "4", "AvgC>2.5": "2", "AvgC<2.5": "2", "AvgH": "9"}, {"AvgCH": "2"}]
+    add_odds(priced)
+    assert priced[0]["odds_goals"] == market_goals(0.5, 0.25, 0.5) and "odds_goals" not in priced[1]
+    with_odds = [{**r, "odds_goals": (0.2, 3.0)} for r in results]
+    teams = {"Inter", "Monza"}
+    assert fit(with_odds, today, teams, odds_share=0)[2] == model[2] != fit(with_odds, today, teams)[2]
+    # odds of a match on the day itself are never used
+    same_day = {**results[-1], "date": today, "odds_goals": (9.0, 0.1)}
+    assert fit(with_odds + [same_day], today, teams)[2:] == fit(with_odds, today, teams)[2:]
+    assert weighted(results, today)[0][0] == 0.5 ** ((today - results[0]["date"]).days / 150)
     strong, weak = expected_goals(model, "Inter", "Monza")
     assert strong > weak
     fixtures = {"matches": [
