@@ -65,7 +65,7 @@ Other leagues, without xG and value, seasons 2024-25 and 2025-26 together: the m
 | Premier League | 930 | 1.0032 | 1.0001 (-0.009 to +0.003) | barely |
 | La Liga | 932 | 0.9745 | 0.9617 (-0.021 to -0.005) | yes |
 | Bundesliga | 737 | 0.9967 | 0.9855 (-0.019 to -0.003) | yes |
-| Ligue 1 (history still downloading) | 738 | 0.9920 | 0.9871 (-0.011 to +0.001) | yes |
+| Ligue 1 | 738 | 0.9920 | 0.9824 (-0.018 to -0.002) | yes |
 
 The settings were chosen on these same matches, so they flatter the model a little.
 
