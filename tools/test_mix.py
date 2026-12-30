@@ -28,10 +28,10 @@ def rows(slug):
                 continue
             day = r["date"]
             if day not in days:
-                days[day] = app.fit(history, day, previous), players.Model(played, day)
+                days[day] = app.fit(history, day, previous, league.xg_share), players.Model(played, day)
             model, squads = days[day]
-            p = app.probabilities(*app.model_goals(model, squads if league.use_value else None,
-                                                   r["HomeTeam"], r["AwayTeam"]))
+            p = app.probabilities(*app.model_goals(model, squads, r["HomeTeam"], r["AwayTeam"],
+                                                   strength=league.value_strength))
             actual = 0 if r["FTHG"] > r["FTAG"] else 1 if r["FTHG"] == r["FTAG"] else 2
             out.append(([p["home"], p["draw"], p["away"]], quoted[0], closing, actual))
     return out

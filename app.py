@@ -1,7 +1,6 @@
 """Serie A predictor. Run `python app.py`, open http://127.0.0.1:8765 (`--test`, `--backtest`, `--record`, `--score`, `--site`)."""
 import csv, io, itertools, json, math, os, sys, tempfile, urllib.error, urllib.request
 from collections import defaultdict
-from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -58,9 +57,6 @@ PROMOTED = (0.8, 1.3)    # starting attack and defence of a promoted team (1 = a
 LOW_SCORE = -0.12        # Dixon-Coles correction for 0-0, 1-0, 0-1, 1-1
 TOTAL_PULL = 0.4         # how far expected total goals are pulled to the league average
 COUNT_PRIOR = 4          # same as PRIOR, for corners and cards
-# tested on 865 matches, Oct 2024 to Dec 2026 (tools/test_value.py)
-XG_SHARE = 0.25          # how much xG counts against actual goals, where known
-VALUE_STRENGTH = 0.3     # how much the market value of the two XIs moves expected goals
 FORECASTS = "forecasts.csv"
 
 
@@ -160,7 +156,7 @@ def weighted(history, day):
     return [(0.5 ** ((day - r["date"]).days / HALF_LIFE), r) for r in history if 0 < (day - r["date"]).days < 800]
 
 
-def fit(history, day, previous):
+def fit(history, day, previous, xg_share=SERIE_A.xg_share):
     """Opponent-adjusted attack and defence strength of every team. `previous` = last season's teams."""
     past = weighted(history, day)
     conversion = sum(r["FTHG"] + r["FTAG"] for _, r in past) / sum(r["HST"] + r["AST"] for _, r in past)
@@ -168,7 +164,7 @@ def fit(history, day, previous):
     for w, r in past:
         goals = r["FTHG"], r["FTAG"]
         if "xg" in r:
-            goals = tuple((1 - XG_SHARE) * g + XG_SHARE * x for g, x in zip(goals, r["xg"]))
+            goals = tuple((1 - xg_share) * g + xg_share * x for g, x in zip(goals, r["xg"]))
         vh, va = ((1 - SOT_SHARE) * g + SOT_SHARE * conversion * r[t] for g, t in zip(goals, ("HST", "AST")))
         games.append((w, r["HomeTeam"], r["AwayTeam"], vh, va))
     total = sum(g[0] for g in games)
@@ -202,12 +198,12 @@ def expected_goals(model, home, away):
     return lh * f, la * f
 
 
-def model_goals(model, squads, home, away, info=None):
+def model_goals(model, squads, home, away, info=None, strength=SERIE_A.value_strength):
     """Expected goals, tilted towards the side fielding the more valuable XI."""
     lh, la = expected_goals(model, home, away)
     if squads is None:
         return lh, la
-    tilt = math.exp(VALUE_STRENGTH * squads.value_edge(home, away, info) / 2)
+    tilt = math.exp(strength * squads.value_edge(home, away, info) / 2)
     return lh * tilt, la / tilt
 
 
@@ -301,8 +297,6 @@ def player_data(league=SERIE_A):
 
 
 def add_xg(league, seasons, first_year):
-    if not league.use_xg:
-        return
     totals = players.xg_totals(player_data(league)[0])
     for year, rows in enumerate(seasons, first_year):
         for r in rows:
@@ -319,13 +313,13 @@ def predictions(league, today):
     odds = parse_odds(saved.read_text(encoding="utf-8"), league) if saved.exists() else {}
     played, upcoming = player_data(league)
     squads = players.Model(played, today) if played or upcoming else None
-    model = fit(history, today, previous)
+    model = fit(history, today, previous, league.xg_share)
     matches = []
     skipped = set()
     for m in next_round(fixtures, results, today, league, skipped):
         home, away = m["home"], m["away"]
         info = upcoming.get(f"{home}|{away}")
-        own = probabilities(*model_goals(model, squads if league.use_value else None, home, away, info))
+        own = probabilities(*model_goals(model, squads, home, away, info, league.value_strength))
         quoted, early = odds.get((home, away)), early_market(info)
         used = quoted or early
         kickoff = datetime.fromisoformat(info["kickoff"]).astimezone() if info and info.get("kickoff") else None
@@ -578,7 +572,7 @@ class Handler(BaseHTTPRequestHandler):
         self.redirect(303, home)
 
 
-def backtest(results, history, previous, warmup=50, played=()):
+def backtest(league, results, history, previous, warmup=50, played=()):
     """Predict each match of `results` from earlier days only."""
     scores = {name: [0, 0.0, 0.0, 0] for name in ("model", "base rates", "bookmakers")}
     n = 0
@@ -591,7 +585,8 @@ def backtest(results, history, previous, warmup=50, played=()):
         h, a = r["FTHG"], r["FTAG"]
         actual = 0 if h > a else 1 if h == a else 2
         squads = players.Model(played, r["date"]) if played else None
-        p = probabilities(*model_goals(fit(history, r["date"], previous), squads, r["HomeTeam"], r["AwayTeam"]))
+        p = probabilities(*model_goals(fit(history, r["date"], previous, league.xg_share), squads,
+                                        r["HomeTeam"], r["AwayTeam"], strength=league.value_strength))
         base = [sum(test(x["FTHG"], x["FTAG"]) for x in past) / len(past)
                 for test in (lambda h, a: h > a, lambda h, a: h == a, lambda h, a: h < a, lambda h, a: h + a > 2)]
         for name, probs, over in (("model", [p["home"], p["draw"], p["away"]], p["over"]),
@@ -622,26 +617,25 @@ def compare(league):
     """Log loss with and without xG and squad value, on the same matches: two past seasons and this one."""
     current, played = season(league), player_data(league)[0]
     losses, squads = {name: [] for name in VERSIONS}, {}
-    for xg in (False, True):
-        seasons = [parse_results(read(league, f"past_{code(y)}.csv"), xg=False) for y in range(current - 4, current)]
-        seasons.append(parse_results(read(league, files(current)[0])))
-        add_xg(replace(league, use_xg=xg), seasons, current - 4)
-        for i in (2, 3, 4):
-            history = [r for s in seasons[:i + 1] for r in s]
-            previous, models = {r["HomeTeam"] for r in seasons[i - 1]}, {}
-            for r in seasons[i]:
-                if not market(r):
-                    continue
-                day, home, away = r["date"], r["HomeTeam"], r["AwayTeam"]
-                if day not in models:
-                    models[day] = fit(history, day, previous)
-                if day not in squads:
-                    squads[day] = players.Model(played, day)
-                actual = 0 if r["FTHG"] > r["FTAG"] else 1 if r["FTHG"] == r["FTAG"] else 2
-                for name, (with_xg, with_value) in VERSIONS.items():
-                    if with_xg == xg:
-                        p = probabilities(*model_goals(models[day], squads[day] if with_value else None, home, away))
-                        losses[name].append(-math.log(max((p["home"], p["draw"], p["away"])[actual], 1e-9)))
+    seasons = [parse_results(read(league, f"past_{code(y)}.csv"), xg=False) for y in range(current - 4, current)]
+    seasons.append(parse_results(read(league, files(current)[0])))
+    add_xg(league, seasons, current - 4)
+    for i in (2, 3, 4):
+        history = [r for s in seasons[:i + 1] for r in s]
+        previous, models = {r["HomeTeam"] for r in seasons[i - 1]}, {}
+        for r in seasons[i]:
+            if not market(r):
+                continue
+            day, home, away = r["date"], r["HomeTeam"], r["AwayTeam"]
+            if day not in models:
+                models[day] = {xg: fit(history, day, previous, league.xg_share if xg else 0) for xg in (False, True)}
+            if day not in squads:
+                squads[day] = players.Model(played, day)
+            actual = 0 if r["FTHG"] > r["FTAG"] else 1 if r["FTHG"] == r["FTAG"] else 2
+            for name, (with_xg, with_value) in VERSIONS.items():
+                p = probabilities(*model_goals(models[day][with_xg], squads[day] if with_value else None, home, away,
+                                               strength=league.value_strength))
+                losses[name].append(-math.log(max((p["home"], p["draw"], p["away"])[actual], 1e-9)))
     n = len(losses["neither"])
     print(f"\n{league.title}: {n} matches, seasons {code(current - 2)} to {code(current)}")
     for name, values in losses.items():
@@ -660,11 +654,11 @@ def backtest_past(league):
             download(results_url(league, year), saved, lambda t: parse_results(t, xg=False))
         seasons.append(parse_results(saved.read_text(encoding="utf-8"), xg=False))
     add_xg(league, seasons, current - 4)
-    played = player_data(league)[0] if league.use_value else []
+    played = player_data(league)[0]
     for i in (2, 3):
         print(f"\nSeason {code(current - 4 + i)}")
         # warmup=0: history comes from the seasons before
-        backtest(seasons[i], [r for s in seasons[:i + 1] for r in s], {r["HomeTeam"] for r in seasons[i - 1]}, warmup=0, played=played)
+        backtest(league, seasons[i], [r for s in seasons[:i + 1] for r in s], {r["HomeTeam"] for r in seasons[i - 1]}, warmup=0, played=played)
 
 
 def check_cut_download():
@@ -794,6 +788,8 @@ def self_test():
     results = parse_results(f"{head}\n{win}\n{lose}\n")
     today = date(2026, 12, 28)
     model = fit(results, today, {"Inter", "Monza"})
+    with_xg = [{**r, "xg": (0.0, 5.0)} for r in results]
+    assert fit(with_xg, today, {"Inter", "Monza"}, 0)[2] == model[2] != fit(with_xg, today, {"Inter", "Monza"}, 0.5)[2]
     strong, weak = expected_goals(model, "Inter", "Monza")
     assert strong > weak
     fixtures = {"matches": [
@@ -809,6 +805,7 @@ def self_test():
     assert england.team("Wolverhampton") == "Wolves" and england.team("Arsenal") == "Arsenal"
     assert results_url(england, 2026).endswith("/2627/E0.csv") and fixtures_url(england, 2027).endswith("/2027-28/en.1.json")
     check_new_season()
+    assert [(x.xg_share, x.value_strength) for x in leagues.LEAGUES] == [(0.25, 0.3)] + [(0.5, 0.15)] * 4
     mean, half = difference([1.0, 0.8, 1.0, 0.8], [1.0] * 4)
     assert abs(mean + 0.1) < 1e-9 and 0 < half < 0.2
 
@@ -972,7 +969,7 @@ if __name__ == "__main__":
         league = leagues.find(slug)
         print(refresh()[slug] or "Data refreshed.")
         results, history, previous = load(league)
-        backtest(results, history, previous, played=player_data(league)[0] if league.use_value else ())
+        backtest(league, results, history, previous, played=player_data(league)[0])
         backtest_past(league)
         compare(league)
     else:

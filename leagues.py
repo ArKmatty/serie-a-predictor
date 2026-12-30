@@ -14,8 +14,8 @@ class League:
     bsd: int        # BSD league id
     names: dict     # openfootball -> football-data
     bsd_names: dict  # BSD -> football-data, where they differ
-    use_xg: bool = True
-    use_value: bool = True
+    xg_share: float = 0.5         # how much xG counts against actual goals, where known
+    value_strength: float = 0.15  # how much the market value of the two XIs moves expected goals
 
     def folder(self, data: Path) -> Path:
         return data if self.slug == "serie-a" else data / self.slug
@@ -85,11 +85,11 @@ F1_BSD = {
 
 # page order
 LEAGUES = [
-    League("serie-a", "Serie A", "I1", "it.1", 4, I1, I1_BSD),
-    League("premier-league", "Premier League", "E0", "en.1", 1, E0, E0_BSD, use_value=False),
+    League("serie-a", "Serie A", "I1", "it.1", 4, I1, I1_BSD, xg_share=0.25, value_strength=0.3),  # its own tested best
+    League("premier-league", "Premier League", "E0", "en.1", 1, E0, E0_BSD),
     League("la-liga", "La Liga", "SP1", "es.1", 3, SP1, SP1_BSD),
-    League("bundesliga", "Bundesliga", "D1", "de.1", 5, D1, D1_BSD, use_value=False),
-    League("ligue-1", "Ligue 1", "F1", "fr.1", 6, F1, F1_BSD, use_xg=False, use_value=False),
+    League("bundesliga", "Bundesliga", "D1", "de.1", 5, D1, D1_BSD),
+    League("ligue-1", "Ligue 1", "F1", "fr.1", 6, F1, F1_BSD),
 ]
 SERIE_A = LEAGUES[0]
 
