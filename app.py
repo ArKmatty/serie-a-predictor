@@ -11,6 +11,7 @@ import leagues
 import page
 import players
 from leagues import SERIE_A
+from season import SPREAD, score_grid, simulate, standings, zones
 
 def code(year):
     """2026 -> "2627", the way football-data.co.uk names a season."""
@@ -60,7 +61,6 @@ FIT_HALF_LIFE = 75       # HALF_LIFE for team strengths; corners and cards keep 
 BIAS_SHARE = 0.5         # how much of a team's recent disagreement with the odds is corrected
 BIAS_GAMES = 5
 PROMOTED = (0.8, 1.3)    # starting attack and defence of a promoted team (1 = average)
-LOW_SCORE = -0.12        # Dixon-Coles correction for 0-0, 1-0, 0-1, 1-1
 TOTAL_PULL = 0.4         # how far expected total goals are pulled to the league average
 COUNT_PRIOR = 4          # same as PRIOR, for corners and cards
 FORECASTS = "forecasts.csv"
@@ -112,21 +112,39 @@ def parse_odds(text, league):
     return {(r["HomeTeam"], r["AwayTeam"]): market(r) for r in reader if r["Div"] == league.code and market(r)}
 
 
-def next_round(fixtures, results, today, league, skipped=None):
-    """Upcoming matches up to the end of the next round, plus rearranged ones that fall before it.
-
-    Matches of a team not yet matched to a results name are left out and the name added to `skipped`.
-    """
-    played = {(r["HomeTeam"], r["AwayTeam"]) for r in results}
+def fixture_scores(fixtures):
+    """(date, home, away, home goals, away goals) of the fixtures file's finished matches."""
     scored = []
     for m in fixtures["matches"]:
         score = m.get("score") or {}
         final = score if isinstance(score, list) else score.get("ft")  # a list is the short form
         if final:
             scored.append((m["date"], m["team1"], m["team2"], *final))
-    names = {t: t for pair in played for t in pair}
+    return scored
+
+
+def team_names(fixtures, results, league):
+    """{fixtures name: results name} for every team that can be matched."""
+    names = {r[side]: r[side] for r in results for side in ("HomeTeam", "AwayTeam")}
     names.update(league.names)
-    names.update(leagues.learn(league.names, scored, results))
+    names.update(leagues.learn(league.names, fixture_scores(fixtures), results))
+    return names
+
+
+def final_scores(text):
+    """(home, away, home goals, away goals) of every row with a score, awarded matches included."""
+    return [(r["HomeTeam"], r["AwayTeam"], int(r["FTHG"]), int(r["FTAG"]))
+            for r in csv.DictReader(io.StringIO(text.lstrip("\ufeff"))) if r.get("FTHG") and r.get("FTAG")]
+
+
+def next_round(fixtures, results, today, league, skipped=None):
+    """Upcoming matches up to the end of the next round, plus rearranged ones that fall before it.
+
+    Matches of a team not yet matched to a results name are left out and the name added to `skipped`.
+    """
+    played = {(r["HomeTeam"], r["AwayTeam"]) for r in results}
+    scored = fixture_scores(fixtures)
+    names = team_names(fixtures, results, league)
     upcoming, rounds = [], defaultdict(list)
     for m in fixtures["matches"]:
         rounds[m["round"]].append(date.fromisoformat(m["date"]))
@@ -257,18 +275,6 @@ def corrections(rows, plain, seen):
     return {t: team_bias([sign * gap(r) for sign, r in mine[-BIAS_GAMES:]]) for t, mine in games.items()}
 
 
-def score_grid(lh, la):
-    def poisson(lam):
-        return [math.exp(-lam) * lam ** k / math.factorial(k) for k in range(11)]
-
-    grid = {(h, a): p * q for h, p in enumerate(poisson(lh)) for a, q in enumerate(poisson(la))}
-    for (h, a), factor in (((0, 0), 1 - lh * la * LOW_SCORE), ((0, 1), 1 + lh * LOW_SCORE),
-                           ((1, 0), 1 + la * LOW_SCORE), ((1, 1), 1 - LOW_SCORE)):
-        grid[h, a] *= factor
-    total = sum(grid.values())
-    return {score: p / total for score, p in grid.items()}
-
-
 def probabilities(lh, la):
     grid = score_grid(lh, la)
 
@@ -373,11 +379,17 @@ def add_xg(league, seasons, first_year):
                 r["xg"] = xg
 
 
+def stamp(league):
+    """Changes whenever one of the league's data files does."""
+    folder = league.folder(DATA)
+    paths = [p for pattern in ("results_*.csv", "past_*.csv", "fixtures_*.json") for p in folder.glob(pattern)]
+    paths += [*players.cache(league).glob("*.json"), *DATA.glob("odds.csv")]
+    return tuple(sorted((str(p), p.stat().st_mtime_ns) for p in paths))
+
+
 def forecast(league, today):
     """The match model as of `today`, worked out again only when the league's data files change."""
-    folder = league.folder(DATA)
-    paths = [*folder.glob("results_*.csv"), *folder.glob("past_*.csv"), *players.cache(league).glob("*.json")]
-    return cached_forecast(league, today, tuple(sorted((str(p), p.stat().st_mtime_ns) for p in paths)))
+    return cached_forecast(league, today, stamp(league))
 
 
 @lru_cache(maxsize=16)
@@ -393,6 +405,41 @@ def cached_forecast(league, today, stamp):
     squads = players.Model(played, today) if played or upcoming else None
     bias = corrections([r for r in results if r["date"] < today], plain, {})
     return Forecast(fit(history, today, previous, league.xg_share), squads, bias, league.value_strength)
+
+
+def season_table(league, today):
+    """Current table and, if every team can be named, the chances of each finishing place."""
+    return cached_table(league, today, stamp(league))
+
+
+@lru_cache(maxsize=16)
+def cached_table(league, today, stamp):
+    year = season(league)
+    text = read(league, files(year)[0])
+    results, fixtures = parse_results(text), json.loads(read(league, files(year)[1]))
+    scores = final_scores(text)
+    names = team_names(fixtures, results, league)
+    pairs = [(m["team1"], m["team2"]) for m in fixtures["matches"]]
+    unknown = sorted({t for pair in pairs for t in pair if t not in names})
+    pairs = [(names.get(h, h), names.get(a, a)) for h, a in pairs]
+    table = standings(sorted({t for pair in pairs for t in pair} | {t for s in scores for t in s[:2]}), scores)
+    chances = None
+    if not unknown:
+        saved = DATA / "odds.csv"
+        odds = parse_odds(saved.read_text(encoding="utf-8"), league) if saved.exists() else {}
+        upcoming, model = player_data(league)[1], forecast(league, today)
+        played = {s[:2] for s in scores}
+        games = []
+        for home, away in pairs:
+            if (home, away) in played:
+                continue
+            info = upcoming.get(f"{home}|{away}")
+            quoted = odds.get((home, away)) or early_market(info)
+            goals = (market_goals(quoted[0][0], quoted[0][1], quoted[1]) if quoted
+                     else model.goals(home, away, info))
+            games.append((home, away, *goals))
+        chances = simulate(table, games, SPREAD)
+    return {"table": table, "chances": chances, "unknown": unknown, "updated": results[-1]["date"]}
 
 
 def predictions(league, today):
@@ -878,6 +925,37 @@ def check_new_season():
         pass
 
 
+def check_season_table():
+    """Unplayed fixtures are simulated whatever their date; an awarded match counts and is not replayed."""
+    global DATA, simulate
+    real = DATA, simulate, players.KEY_FILE
+    head = "Div,Date,HomeTeam,AwayTeam," + ",".join(f"{h},{a}" for _, h, a in STATS)
+    results = "\n".join([head, "I1,01/09/2026,Inter,Monza,3,0,2,0,18,6,8,2,7,3,1,3",
+                         "I1,08/09/2026,Monza,Inter,0,2,0,2,7,15,2,6,3,6,3,1", "I1,09/09/2026,Roma,Monza,0,2" + "," * 10])
+    fixtures = [{"round": "Matchday 1", "date": "2026-09-01", "team1": home, "team2": away} for home, away in
+                (("FC Internazionale Milano", "AC Monza"), ("AC Monza", "FC Internazionale Milano"),
+                 ("AS Roma", "AC Monza"), ("FC Internazionale Milano", "AS Roma"))]  # the last one was postponed
+    seen = []
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            DATA, players.KEY_FILE = Path(folder), Path(folder) / "no-key"
+            year = season_of(date.today())
+            for name in (files(year)[0], f"past_{code(year - 1)}.csv", f"past_{code(year - 2)}.csv"):
+                (DATA / name).write_text(results, encoding="utf-8")
+            (DATA / files(year)[1]).write_text(json.dumps({"matches": fixtures}), encoding="utf-8")
+            simulate = lambda table, games, spread=0.0: seen.extend(g[:2] for g in games) or {}
+            data = season_table(SERIE_A, date(2026, 12, 28))
+            assert seen == [("Inter", "Roma")] and data["chances"] == {} and data["unknown"] == []
+            assert [(r["team"], r["points"]) for r in data["table"]] == [("Inter", 6), ("Monza", 3), ("Roma", 0)]
+            fixtures.append({"round": "Matchday 2", "date": "2027-01-01", "team1": "Nuova Squadra", "team2": "AS Roma"})
+            (DATA / files(year)[1]).write_text(json.dumps({"matches": fixtures}), encoding="utf-8")
+            data = season_table(SERIE_A, date(2026, 12, 29))
+            assert data["chances"] is None and data["unknown"] == ["Nuova Squadra"]
+            assert any(r["team"] == "Nuova Squadra" and r["points"] == 0 for r in data["table"])
+        finally:
+            DATA, simulate, players.KEY_FILE = real
+
+
 def self_test():
     global DATA
     p = probabilities(2.0, 0.8)
@@ -986,6 +1064,20 @@ def self_test():
     assert players.due(seen(0.4), noon + hours(2), noon)  # within 3 hours of kick-off: every time
     assert not players.due(seen(5), noon + hours(20), noon) and players.due(seen(7), noon + hours(20), noon)
     assert not players.due(seen(11), noon + hours(90), noon) and players.due(seen(13), noon + hours(90), noon)
+    table = standings(["Inter", "Roma", "Como", "Bari"], [("Inter", "Roma", 2, 0), ("Como", "Inter", 1, 1)])
+    assert [(r["team"], r["points"], r["gd"]) for r in table] == [("Inter", 4, 2), ("Como", 1, 0), ("Bari", 0, 0), ("Roma", 0, -2)]
+    over = simulate(table, [])
+    assert over["Inter"]["places"] == [1, 0, 0, 0] and over["Inter"]["points"] == 4
+    games = [("Roma", "Como", 1.5, 1.0), ("Bari", "Inter", 0.8, 2.0)]
+    chances = simulate(table, games)
+    assert chances == simulate(table, games)
+    assert all(abs(sum(c["places"][i] for c in chances.values()) - 1) < 1e-9 for i in range(4))
+    assert abs(sum(chances["Roma"]["places"]) - 1) < 1e-9
+    z = zones([0.1] * 4 + [0] * 11 + [0.2, 0.3, 0.1])
+    assert abs(z["top4"] - 0.4) < 1e-9 and z["playoff"] == 0.2 and abs(z["down"] - 0.4) < 1e-9
+    assert zones([0.05] * 20)["playoff"] is None and abs(zones([0.05] * 20)["down"] - 0.15) < 1e-9
+    assert ("Roma", "Monza", 0, 2) in final_scores(f"{head}\n{win}\n{awarded}\n")
+    check_season_table()
     check_cut_download()
     check_site()
 

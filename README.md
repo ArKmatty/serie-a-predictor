@@ -15,6 +15,7 @@ Open http://127.0.0.1:8765. **Refresh data** downloads the latest files (also do
 - `python app.py --test`: self-check
 - `python app.py --backtest [league]`: match prediction accuracy on this season and the two before (`serie-a` by default, or `premier-league`, `la-liga`, `bundesliga`, `ligue-1`)
 - `python tools/tune_cards.py`: card model tuning and test
+- `python tools/check_season.py`: test the season forecast on past seasons
 - `python app.py --record`: refresh and save forecasts without opening the page
 - `python app.py --score`: how saved forecasts did against the odds
 
@@ -69,6 +70,23 @@ Serie A: `python app.py --backtest`, run 30 December 2026. Each match is predict
 "The correction" shifts each team by half its recent average disagreement with the odds (share picked among four on these matches). The Premier League ends slightly worse than before both changes. All leagues keep one setting, since choosing per league on the same matches would mostly fit chance. The settings were chosen partly on these matches, so they flatter the model a little.
 
 **Mixing the model into the odds** (`python tools/test_mix.py`, 29 December 2026, 3,519 matches, four leagues): the best mix, about 20% model, lowered log loss by 0.0006 against average odds, with a 95% range of -0.0017 to +0.0005, and was worse in the Bundesliga. Not proven, so the page shows the odds unmixed.
+
+### Season forecast
+The rest of the season is played 10,000 times from the match model, or from the odds where a match already has them. Teams are ranked on points, goal difference and goals (not head-to-head), and points deductions are not counted. Each simulated season also varies every team's strength a little (`SPREAD` in `season.py`).
+
+`python tools/check_season.py` (30 December 2026) stood halfway through 2023-24, 2024-25 and 2025-26 in all five leagues and compared title, top 4 and relegation chances with the final tables:
+
+| Said | Cases | Mean said | Happened |
+|---|---|---|---|
+| under 5% | 638 | 0.3% | 0.2% |
+| 5-20% | 66 | 11% | 12% |
+| 20-40% | 43 | 28% | 26% |
+| 40-60% | 24 | 49% | 46% |
+| 60-80% | 30 | 72% | 77% |
+| 80-95% | 25 | 88% | 88% |
+| over 95% | 38 | 99% | 100% |
+
+**This is only 15 seasons,** and chances within one season move together, so the middle bands can be well off. The spread was chosen on these same seasons.
 
 ### Yellow card chance
 Based on the player's cards and fouls since 2024-25, the referee and the opponent. Settings chosen on Aug 2025 to mid Jan 2026, then tested on 7,524 later starts:
