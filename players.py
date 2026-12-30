@@ -242,22 +242,21 @@ def on_pitch(xi, formation, confirmed):
 
 
 def refresh(league, season, wanted, cap, results=()):
-    """Returns (warning or '', matches downloaded). Saved data survives a failure."""
+    """Returns (warnings as (key in texts, values), matches downloaded). Saved data survives a failure."""
     if not KEY_FILE.exists():
-        return "", 0
+        return [], 0
     before = len(load(league)[0])
     try:
         cache(league).mkdir(parents=True, exist_ok=True)
         seasons = {s["year"]: s["id"] for s in get(f"leagues/{league.bsd}/seasons/")["seasons"]}
         unknown = update_upcoming(league, seasons[season], wanted, results)  # first: it matters more than history
         have, total = update_history(league, season, seasons, cap)
-        warnings = [f"No player data found for {home} - {away}." for home, away in unknown]
+        warnings = [("no_player_data", {"home": home, "away": away}) for home, away in unknown]
         if have < total:
-            warnings.append(f"Player history still downloading: {have} of {total} matches.")
-        warning = " ".join(warnings)
+            warnings.append(("history", {"have": have, "total": total}))
     except Exception as e:
-        warning = f"Player data refresh failed, showing saved data: {e}"
-    return warning, len(load(league)[0]) - before
+        warnings = [("players_failed", {"error": str(e)})]
+    return warnings, len(load(league)[0]) - before
 
 
 def load(league=SERIE_A):

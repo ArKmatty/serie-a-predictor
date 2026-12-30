@@ -1,5 +1,5 @@
 """Serie A predictor. Run `python app.py`, open http://127.0.0.1:8765 (`--test`, `--backtest`, `--record`, `--score`, `--site`)."""
-import csv, io, itertools, json, math, os, sys, tempfile, urllib.error, urllib.request
+import csv, io, itertools, json, math, os, re, string, sys, tempfile, urllib.error, urllib.request
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
@@ -10,6 +10,7 @@ from pathlib import Path
 import leagues
 import page
 import players
+import texts
 from leagues import SERIE_A
 from season import SPREAD, score_grid, simulate, standings, zones
 
@@ -471,8 +472,7 @@ def predictions(league, today):
             "squads": squad_table(squads, info, home, away) if squads else None,
         })
     matches.sort(key=lambda x: (x["date"], x["kickoff"].timestamp() if x["kickoff"] else 0))
-    note = (f"Matches of {', '.join(sorted(skipped))} appear once the team has a result."
-            if skipped else "")
+    note = [("appear_later", {"teams": ", ".join(sorted(skipped))})] if skipped else []
     return matches, results[-1]["date"], note
 
 
@@ -612,7 +612,7 @@ def score_log(results_by_slug):
     return "\n\n".join(blocks) or "No finished match with a saved forecast and odds yet."
 
 
-def draw(league, tab, today, warning="", built=None, lang="en"):
+def draw(league, tab, today, warning=(), built=None, lang="en"):
     """One page, for the local server and the public site. Raises on a data problem."""
     if tab == "table":
         return page.table(league, season_table(league, today), warning, built, lang)
@@ -620,10 +620,10 @@ def draw(league, tab, today, warning="", built=None, lang="en"):
         rows = track_record(league, read_log(), load(league)[1])  # past seasons too: the record carries over
         return page.record(league, rows, rates(rows), warning, built, lang)
     matches, updated, note = predictions(league, today)
-    return page.page(league, matches, updated, " ".join(filter(None, (warning, note))), built, lang)
+    return page.page(league, matches, updated, [*warning, *note], built, lang)
 
 
-def render(league, tab, lang, today, warning=""):
+def render(league, tab, lang, today, warning=()):
     try:
         return draw(league, tab, today, warning, lang=lang)
     except Exception as e:  # show any data problem on the page
@@ -639,7 +639,10 @@ def download(url, path, check):
 
 
 def refresh():
-    """Download the files. A bad or failed download keeps the saved copy. Returns {league slug: warning or ''}."""
+    """Download the files. A bad or failed download keeps the saved copy.
+
+    Returns {league slug: warnings}, each warning a (key in texts, values) pair.
+    """
     DATA.mkdir(exist_ok=True)
     shared = []
     try:
@@ -679,23 +682,23 @@ def refresh():
                 pairs = {(m["home"], m["away"]) for m in next_round(fixtures, results, date.today(), league)}
                 warning, downloaded = players.refresh(league, year, pairs, history, results)
                 history -= downloaded
-                warnings.append(warning)
+                warnings += warning
             except Exception as e:
-                warnings.append(f"Player data not refreshed: {e}")
+                warnings.append(("players_not_refreshed", {"error": str(e)}))
             try:
                 record(league, predictions(league, date.today())[0])
             except Exception as e:
-                warnings.append(f"Forecasts not saved: {e}")
+                warnings.append(("forecasts_not_saved", {"error": str(e)}))
         except Exception as e:  # one league's trouble must not stop the others
-            warnings.append(f"Refresh failed: {e}")
+            warnings.append(("refresh_failed", {"error": str(e)}))
         if problems:
-            warnings.insert(0, "Refresh failed for some files, showing saved data. " + "; ".join(problems))
-        out[league.slug] = " ".join(filter(None, warnings))
+            warnings.insert(0, ("refresh_files", {"details": "; ".join(problems)}))
+        out[league.slug] = warnings
     return out
 
 
 def summary(warnings):
-    return " ".join(f"{leagues.find(slug).title}: {w}" for slug, w in warnings.items() if w)
+    return " ".join(f"{leagues.find(slug).title}: {texts.sentences('en', w)}" for slug, w in warnings.items() if w)
 
 
 def build_site(warnings):
@@ -705,7 +708,7 @@ def build_site(warnings):
     failed, broken = [], 0
     for league, tab, lang in HOMES.values():
         name = "-".join([league.slug, *([lang] if lang != "en" else []), *([tab] if tab != "round" else [])])
-        kept, warning = pages / f"{name}.html", warnings.get(league.slug, "")
+        kept, warning = pages / f"{name}.html", warnings.get(league.slug, [])
         try:
             text = draw(league, tab, date.today(), warning, datetime.now(), lang)
             kept.write_text(text, encoding="utf-8")
@@ -724,7 +727,8 @@ def build_site(warnings):
 
 
 # path -> (league, tab, language)
-HOMES = {"/" + page.address(league, tab): (league, tab, "en") for league in leagues.LEAGUES for tab in page.TABS}
+HOMES = {"/" + page.address(league, tab, lang): (league, tab, lang)
+         for lang in texts.LANGUAGES for league in leagues.LEAGUES for tab in page.TABS}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -739,7 +743,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in HOMES:
             return self.redirect(301, self.path + "/") if self.path + "/" in HOMES else self.send_error(404)
         league, tab, lang = HOMES[self.path]
-        body = render(league, tab, lang, date.today(), Handler.warnings.get(league.slug, "")).encode()
+        body = render(league, tab, lang, date.today(), Handler.warnings.get(league.slug, [])).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -883,9 +887,9 @@ def check_cut_download():
             players.ROOT, players.KEY_FILE = Path(folder), Path(folder)
             players.get = source(25)
             warning, downloaded = players.refresh(SERIE_A, 2026, set(), 300)
-            assert "429" in warning and downloaded == 25 and len(players.load()[0]) == 25
+            assert "429" in texts.sentences("en", warning) and downloaded == 25 and len(players.load()[0]) == 25
             players.get = source(100)
-            assert players.refresh(SERIE_A, 2026, set(), 300) == ("", 15)
+            assert players.refresh(SERIE_A, 2026, set(), 300) == ([], 15)
         finally:
             players.get, players.ROOT, players.KEY_FILE = real
 
@@ -900,7 +904,7 @@ def check_site():
     def stub(league, today):
         if league.slug in broken:
             raise KeyError("New Town FC")
-        return [], today, {}
+        return [], today, []
 
     def table_stub(league, today):
         if league.slug in broken_table:
@@ -921,14 +925,20 @@ def check_site():
             load = load_stub
             DATA.mkdir()
             assert build_site({}) == [] and all(built(x.slug) for x in leagues.LEAGUES)
+            drawn = list(SITE.rglob("index.html"))
+            assert len(drawn) == 30
+            for file in drawn:
+                for href in re.findall("href='([^']*)'", file.read_text(encoding="utf-8")):
+                    assert (file.parent / href / "index.html").exists(), (file, href)
             good = built("la-liga")
             broken = {"la-liga"}
-            assert build_site({"serie-a": "A warning."}) == ["La Liga"]
+            warned = [("refresh_failed", {"error": "A warning."})]
+            assert build_site({"serie-a": warned}) == ["La Liga"]
             assert built("la-liga") == good and "A warning." in built("serie-a")
             # a broken Table tab keeps its old copy and does not hold back the Round tab
             broken, broken_table = set(), {"la-liga"}
             old_table = built("la-liga", "table")
-            assert build_site({"la-liga": "Fresh."}) == ["La Liga"]
+            assert build_site({"la-liga": [("refresh_failed", {"error": "Fresh."})]}) == ["La Liga"]
             assert built("la-liga", "table") == old_table and "Fresh." in built("la-liga")
             broken = {"la-liga"}
             (DATA / "pages" / "la-liga.html").unlink()
@@ -1065,6 +1075,51 @@ def check_track_record():
     shown = page.record(SERIE_A, named * 49, rates(named * 49))
     assert "&lt;b&gt;" in shown and "<b> –" not in shown and "Too early to judge" in shown
     assert "Too early to judge" not in page.record(SERIE_A, named * 50, rates(named * 50))
+
+
+def check_italian():
+    fields = lambda t: {f for _, f, _, _ in string.Formatter().parse(t) if f}
+    assert all(set(t) == {"en", "it"} and all(t.values()) and fields(t["en"]) == fields(t["it"]) for t in texts.TEXTS.values())
+    assert texts.day("it", date(2027, 1, 2)) == "sabato 2 gennaio" and texts.day("en", date(2027, 1, 2)) == "Saturday 2 January"
+    assert texts.number("it", 9.46, 1) == "9,5" and texts.number("en", 9.46, 1) == "9.5"
+    assert texts.reason("it", "Muscle Injury") == "infortunio muscolare"
+    assert texts.reason("en", "yellow_card_accumulation_suspension") == "suspended, yellow cards"
+    assert texts.reason("it", "<New> thing") == "<New> thing"
+
+    squad = players.Model([], date(2026, 12, 28))
+    eleven = [{"id": n, "name": f"P{n}", "position": "G" if not n else "D", "number": n} for n in range(11)]
+    info = {"status": "confirmed", "referee": None, "referee_name": None, "formations": {"home": "4-4-2", "away": "4-4-2"},
+            "out": {"home": [{"name": "A", "reason": "<New> thing"}, {"name": "B", "reason": "Muscle Injury"}]},
+            "lineups": {"home": eleven, "away": eleven}}
+    lineup = squad_table(squad, info, "Inter", "Monza")
+    stats = {label: (1.5, 0.5) for label, _, _ in STATS}
+    match = {"round": "Matchday 3", "home": "Inter", "away": "Monza", "kickoff": None, "date": date(2027, 1, 2),
+             "own": probabilities(2, 1), "shown": probabilities(2, 1), "corners": 9.46, "yellows": 4.0,
+             "averages": (stats, stats), "squads": lineup, "odds": None, "odds_source": "early"}
+    names = ["Inter"] + [f"Team{n}" for n in range(17)]
+    data = {"table": standings(names, []), "unknown": [], "updated": date(2026, 9, 1),
+            "chances": {t: {"places": [1 / 18] * 18, "points": 40.0} for t in names}}
+    row = {"date": date(2027, 1, 2), "home": "Inter", "away": "Monza", "score": "2-0", "actual": 0,
+           "shown": [0.6, 0.2, 0.2], "model": [0.5, 0.3, 0.2], "bookmakers": [0.6, 0.2, 0.2]}
+    built = datetime(2027, 1, 2, 9, 5)
+
+    def pages(lang):
+        warned = [("history", {"have": 1, "total": 2})]
+        return [page.page(SERIE_A, [match, {**match, "odds_source": None, "squads": None}], date(2027, 1, 2), warned, lang=lang),
+                page.page(SERIE_A, [], date(2027, 1, 2), built=built, lang=lang),
+                page.table(SERIE_A, data, lang=lang), page.table(SERIE_A, {**data, "chances": None, "unknown": ["X"]}, lang=lang),
+                page.record(SERIE_A, [row], rates([row]), lang=lang), page.record(SERIE_A, [], rates([]), lang=lang),
+                page.error(SERIE_A, "boom", tab="table", lang=lang)]
+
+    italian, english = pages("it"), pages("en")
+    left = [(n, t["en"]) for n, html in enumerate(italian) for t in texts.TEXTS.values()
+            if not fields(t["en"]) and t["en"] != t["it"] and f">{t['en']}<" in html]
+    assert not left, left
+    assert all("<html lang=it>" in html for html in italian) and "Giornata 3" in italian[0]
+    assert "Scudetto" in italian[2] and "Title" in english[2]
+    assert "href='../../table/'" in italian[2] and "href='../it/table/'" in english[2]  # the same page, other language
+    assert "infortunio muscolare" in italian[0] and "Muscle Injury" in english[0]
+    assert all("&lt;New&gt; thing" in html and "<New>" not in html for html in (italian[0], english[0]))
 
 
 def self_test():
@@ -1246,6 +1301,7 @@ def self_test():
     assert page.link("premier-league/table/", "la-liga/table/") == "../../la-liga/table/"
     check_table_page()
     check_track_record()
+    check_italian()
 
     # before any history is downloaded, lineups still show, without figures
     bare = squad_table(players.Model([], today), {"status": "predicted", "referee": None, "referee_name": None, "out": {},
@@ -1296,7 +1352,7 @@ if __name__ == "__main__":
     elif "--backtest" in sys.argv:
         slug = next((a for a in sys.argv[1:] if not a.startswith("-")), SERIE_A.slug)
         league = leagues.find(slug)
-        print(refresh()[slug] or "Data refreshed.")
+        print(summary({slug: refresh()[slug]}) or "Data refreshed.")
         results, history, previous = load(league)
         backtest(league, results, history, previous, played=player_data(league)[0])
         backtest_past(league)

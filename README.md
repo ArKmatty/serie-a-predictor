@@ -1,6 +1,6 @@
 # Serie A predictor
 
-Local app for personal use. It shows probabilities for the next round of Serie A, the Premier League, La Liga, the Bundesliga and Ligue 1, one page each. Status as of 28 December 2026.
+Local app for personal use. It shows probabilities for the next round of Serie A, the Premier League, La Liga, the Bundesliga and Ligue 1. Status as of 30 December 2026.
 
 ## Use
 Needs Python 3, nothing to install. For player stats, put a free API key from sports.bzzoiro.com in `bsd_key.txt` in this folder (don't share that file). Without it the app works, minus players. The first download takes a few minutes.
@@ -28,7 +28,12 @@ GitHub Actions (`.github/workflows/page.yml`) rebuilds a copy of the page on a s
 - `python app.py --site`: build the same page into `site/`
 
 ## What it shows
-The next round as a pools slip: one row per match, by day and kick-off time, with 1 / X / 2, over 2.5 and both teams score in percent. Open a match for likely scores, corners, yellow cards, both lineups on a pitch in formation (shots and card chance under each name, three biggest card risks marked; sides are approximate until lineups are confirmed), absences, and team averages.
+Three tabs for each league, in English and Italian (`texts.py` holds every visible text; team, player and league names and error details are not translated).
+
+- **Table:** standings, expected points and the chances of the title, top four, play-off and relegation.
+- **Track record:** finished matches with a forecast saved before kick-off. The PC and the public page keep separate logs, so theirs can differ slightly.
+
+**Round:** The next round as a pools slip: one row per match, by day and kick-off time, with 1 / X / 2, over 2.5 and both teams score in percent. Open a match for likely scores, corners, yellow cards, both lineups on a pitch in formation (shots and card chance under each name, three biggest card risks marked; sides are approximate until lineups are confirmed), absences, and team averages.
 
 ## Where the numbers come from
 - **Bookmaker odds** (football-data average), when published.

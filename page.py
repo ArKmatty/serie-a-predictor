@@ -2,12 +2,13 @@
 from collections import Counter
 from html import escape
 
+import texts
 from leagues import LEAGUES, SERIE_A
 from season import zones
+from texts import say
 
 TABS = ("round", "table", "record")
 FOLDERS = {"round": "", "table": "table/", "record": "record/"}
-TAB_NAMES = {"round": "Round", "table": "Table", "record": "Track record"}
 
 STYLE = """
 :root{color-scheme:light dark;font-family:system-ui,sans-serif;line-height:1.45;
@@ -37,6 +38,7 @@ td,th{padding:.2rem .3rem;text-align:right}
 th{font-weight:600}
 .left{text-align:left}
 .tabs{border-bottom:1px solid var(--line);padding-bottom:.4rem}
+.lang{justify-content:flex-end;margin:0}
 .standings{font-size:.9rem}.standings td{border-top:1px solid var(--line);padding-block:.4rem}
 .pitch{--chalk:light-dark(#2f6b3a59,#ffffff2e);background:light-dark(#e3f0df,#15291a);border:2px solid var(--chalk);border-radius:.4rem;overflow:hidden}
 .half{position:relative;display:flex;flex-direction:column;gap:.7rem;padding:.6rem .3rem 1rem}
@@ -65,12 +67,9 @@ details details>summary{cursor:pointer;padding:.3rem 0}
   .row{grid-template-columns:2.6rem minmax(0,1fr) repeat(3,2.3rem)}
   .row>span:nth-child(n+6){display:none}
   .open{padding:.6rem .4rem}td,th{padding:.2rem .15rem}
-  .wide{display:none}.standings{font-size:.8rem}
+  .wide{display:none}.standings{font-size:.8rem}.standings th{font-size:.65rem;padding-inline:.1rem}
   .half{padding-inline:0}.name{font-size:.7rem}.figures{font-size:.68rem}.team{max-width:22%}.team b{display:block}}
 """
-
-
-REFRESH = "<form method=post action=refresh><button>Refresh data</button></form>"  # relative: stays on the league
 
 
 def address(league, tab="round", lang="en"):
@@ -88,51 +87,61 @@ def link(here, there):
 
 
 def nav(league, tab="round", lang="en"):
-    """Links to every league on the same tab, then to this league's tabs."""
+    """The language switch, links to every league on the same tab, then to this league's tabs."""
     here = address(league, tab, lang)
 
-    def anchor(there, label, current):
-        return f"<a href='{link(here, there)}'{' aria-current=page' if current else ''}>{escape(label)}</a>"
+    def anchor(there, label, current, more=""):
+        return f"<a href='{link(here, there)}'{more}{' aria-current=page' if current else ''}>{escape(label)}</a>"
 
+    switch = "".join(anchor(address(league, tab, x), name, x == lang, f" lang={x}") for x, name in texts.LANGUAGES.items())
     others = "".join(anchor(address(x, tab, lang), x.title, x is league) for x in LEAGUES)
-    tabs = "".join(anchor(address(league, t, lang), TAB_NAMES[t], t == tab) for t in TABS)
-    return f"<nav aria-label=Leagues>{others}</nav><nav class=tabs aria-label=Sections>{tabs}</nav>"
+    tabs = "".join(anchor(address(league, t, lang), say(lang, f"tab_{t}"), t == tab) for t in TABS)
+    return (f"<nav class=lang aria-label='{say(lang, 'language')}'>{switch}</nav>"
+            f"<nav aria-label='{say(lang, 'leagues')}'>{others}</nav>"
+            f"<nav class=tabs aria-label='{say(lang, 'sections')}'>{tabs}</nav>")
 
 
-def shell(league, title, body, warning="", built=None, tab="round", lang="en"):
+def shell(league, title, body, warning=(), built=None, tab="round", lang="en"):
     """`built` = when the public copy was made; it has no refresh button and asks search engines to stay out."""
-    footer = (f"<p><small>Updated {built.day} {built:%B, %H:%M} (Italian time). Estimates for personal interest, not "
-              f"betting advice. Data: football-data.co.uk, openfootball, BSD.</small></p>") if built else ""
-    note = f"<p role=alert>{escape(warning)}</p>" if warning else ""
-    return (f"<!doctype html><html lang=en><meta charset=utf-8>"
+    footer = ""
+    if built:
+        footer = f"<p><small>{say(lang, 'footer', date=texts.date(lang, built), time=f'{built:%H:%M}')}</small></p>"
+    note = f"<p role=alert>{escape(texts.sentences(lang, warning))}</p>" if warning else ""
+    # relative action: stays on the same page
+    refresh = f"<form method=post action=refresh><button>{say(lang, 'refresh')}</button></form>"
+    return (f"<!doctype html><html lang={lang}><meta charset=utf-8>"
             f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"{'<meta name=robots content=noindex>' if built else ''}<title>{escape(league.title)} predictor</title>"
+            f"{'<meta name=robots content=noindex>' if built else ''}"
+            f"<title>{escape(say(lang, 'page_title', league=league.title))}</title>"
             f"<style>{STYLE}</style>{nav(league, tab, lang)}<header><div><h1>{escape(title)}</h1>{body[0]}</div>"
-            f"{'' if built else REFRESH}</header>{note}{body[1]}{footer}")
+            f"{'' if built else refresh}</header>{note}{body[1]}{footer}")
 
 
-def error(league, message, warning="", built=None, tab="round", lang="en"):
-    return shell(league, "Cannot show predictions", ("", f"<p>{escape(message)}</p>"), warning, built, tab, lang)
+def error(league, message, warning=(), built=None, tab="round", lang="en"):
+    return shell(league, say(lang, "cannot_show"), ("", f"<p>{escape(message)}</p>"), warning, built, tab, lang)
 
 
 def percent(value):
     return f"{value * 100:.0f}"
 
 
-def lineups(m):
+def lineups(m, lang="en"):
     squads, home, away = m["squads"], escape(m["home"]), escape(m["away"])
     if not squads:
-        return "<p class=dim>No lineup or player data for this match.</p>"
+        return f"<p class=dim>{say(lang, 'no_lineup')}</p>"
     everyone = squads["home"]["players"] + squads["away"]["players"]
     risks = {id(p) for p in sorted((p for p in everyone if p["card"] is not None), key=lambda p: -p["card"])[:3]}
 
     def card(p):
         return "–" if p["card"] is None else f"{p['card']:.0%}"
 
+    def figure(p, key):
+        return texts.number(lang, p["stats"][key], 1) if p["stats"] else "–"
+
     def man(p):
-        shots = f"{p['stats']['shots']:.1f}" if p["stats"] else "–"
         return (f"<div class=man><span class=shirt>{escape(str(p['number'] or ''))}</span>"
-                f"<span class=name>{escape(p['name'])}</span><span class=figures>{shots} shots</span>"
+                f"<span class=name>{escape(p['name'])}</span>"
+                f"<span class=figures>{say(lang, 'shots_under', n=figure(p, 'shots'))}</span>"
                 f"<span class='figures card{' risk' if id(p) in risks else ''}'>{card(p)}</span></div>")
 
     pitch = ""
@@ -148,41 +157,42 @@ def lineups(m):
         pitch = f"<div class=pitch>{halves}</div>"
     out = []
     for side, team in (("home", home), ("away", away)):
-        missing = ", ".join(f"{escape(p['name'])} ({escape(p.get('reason') or p.get('status') or '?')})"
+        missing = ", ".join(f"{escape(p['name'])} "
+                            f"({escape(texts.reason(lang, p.get('reason') or p.get('status') or '?'))})"
                             for p in squads[side]["out"])
         if missing:
-            out.append(f"<p><small>{team} without: {missing}</small></p>")
+            out.append(f"<p><small>{say(lang, 'without', team=team, players=missing)}</small></p>")
     detail = ""
+    heads = "".join(f"<th>{say(lang, key)}</th>" for key in ("shots", "on_target", "fouls", "card"))
     for side, team in (("home", home), ("away", away)):
         body = "".join(
             f"<tr><td class=left>{escape(p['name'])}</td>"
-            + ("".join(f"<td>{p['stats'][k]:.1f}</td>" for k in ("shots", "on", "fouls")) if p["stats"] else "<td>–</td>" * 3)
+            + "".join(f"<td>{figure(p, k)}</td>" for k in ("shots", "on", "fouls"))
             + f"<td>{card(p)}</td></tr>" for p in squads[side]["players"])
-        detail += (f"<table><tr><th class=left>{team}</th><th>Shots</th><th>On target</th><th>Fouls</th>"
-                   f"<th>Card</th></tr>{body}</table>")
-    referee = escape(squads["referee"]) if squads["referee"] else "not named yet"
-    status = "Confirmed lineups." if squads["confirmed"] else "Predicted lineups" + (
-        ", positions approximate." if pitch else ".")
-    legend = ("Under each name: shots per 90 minutes, and <span class=card>chance of a yellow</span> if he starts "
-              "(three highest in <span class=risk>colour</span>). " if pitch else
-              "Shots per 90 minutes. Card: chance of a yellow if he starts. ")
-    return (f"{pitch}<p><small>{status} {legend}Referee: {referee}.</small></p>{''.join(out)}"
-            f"<details{'' if pitch else ' open'}><summary>All player figures</summary>{detail}</details>")
+        detail += f"<table><tr><th class=left>{team}</th>{heads}</tr>{body}</table>"
+    referee = escape(squads["referee"]) if squads["referee"] else say(lang, "referee_unknown")
+    status = say(lang, "confirmed" if squads["confirmed"] else "predicted_pitch" if pitch else "predicted")
+    legend = say(lang, "legend_pitch" if pitch else "legend_table")
+    return (f"{pitch}<p><small>{status} {legend} {say(lang, 'referee', name=referee)}</small></p>{''.join(out)}"
+            f"<details{'' if pitch else ' open'}><summary>{say(lang, 'all_players')}</summary>{detail}</details>")
 
 
-def averages(m):
+def averages(m, lang="en"):
     home, away = m["averages"]
     shared = [k for k in home if k in away] if home and away else []
     if not shared:
         return ""
-    rows = "".join(f"<tr><td class=left>{k}</td><td>{home[k][0]:.1f}</td><td>{home[k][1]:.1f}</td>"
-                   f"<td>{away[k][0]:.1f}</td><td>{away[k][1]:.1f}</td></tr>" for k in shared)
-    return (f"<details><summary>Team averages this season</summary><table><tr><td></td>"
-            f"<th colspan=2>{escape(m['home'])} at home</th><th colspan=2>{escape(m['away'])} away</th></tr>"
-            f"<tr><td></td>{'<th>for</th><th>against</th>' * 2}</tr>{rows}</table></details>")
+    rows = "".join(f"<tr><td class=left>{say(lang, f'stat_{k}')}</td>"
+                   + "".join(f"<td>{texts.number(lang, v, 1)}</td>" for v in (*home[k], *away[k])) + "</tr>"
+                   for k in shared)
+    pair = f"<th>{say(lang, 'for')}</th><th>{say(lang, 'against')}</th>"
+    return (f"<details><summary>{say(lang, 'season_averages')}</summary><table><tr><td></td>"
+            f"<th colspan=2>{say(lang, 'at_home', team=escape(m['home']))}</th>"
+            f"<th colspan=2>{say(lang, 'away', team=escape(m['away']))}</th></tr>"
+            f"<tr><td></td>{pair * 2}</tr>{rows}</table></details>")
 
 
-def match(m):
+def match(m, lang="en"):
     p, own = m["shown"], m["own"]
     best = max(("home", "draw", "away"), key=p.get)
     signs = "".join(f"<span class='sign{' pick' if k == best else ''}'>{percent(p[k])}</span>"
@@ -190,35 +200,34 @@ def match(m):
     time = f"{m['kickoff']:%H:%M}" if m["kickoff"] else "–"
     scores = ", ".join(f"{h}-{a}" for (h, a), _ in p["scores"])
     if m["odds_source"]:
-        quoted = "bookmaker odds (average)." if m["odds_source"] == "average" else (
-            "early bookmaker odds, which can still move.")
-        source = (f"Figures from {quoted} My model alone: 1 {percent(own['home'])}, X {percent(own['draw'])}, "
-                  f"2 {percent(own['away'])}, over 2.5 {percent(own['over'])}.")
+        source = say(lang, "from_average" if m["odds_source"] == "average" else "from_early") + " " + say(
+            lang, "model_alone", **{k: percent(own[k]) for k in ("home", "draw", "away", "over")})
     else:
-        source = "Figures from my model. Bookmaker odds are not published yet."
+        source = say(lang, "from_model")
+    facts = (("likely_scores", scores), ("over25", f"{p['over']:.0%}"), ("both_score", f"{p['btts']:.0%}"),
+             ("corners", texts.number(lang, m["corners"], 1)), ("yellow_cards", texts.number(lang, m["yellows"], 1)))
+    facts = "".join(f"<span><span class=dim>{say(lang, key)}</span> {value}</span>" for key, value in facts)
     home, away = escape(m["home"]), escape(m["away"])
     return (f"<details class=match><summary class=row><span class=dim>{time}</span><span>{home} – {away}</span>"
             f"{signs}<span class=dim>{percent(p['over'])}</span><span class=dim>{percent(p['btts'])}</span></summary>"
-            f"<div class=open><p class=facts><span><span class=dim>Likely scores</span> {scores}</span>"
-            f"<span><span class=dim>Over 2.5</span> {p['over']:.0%}</span>"
-            f"<span><span class=dim>Both score</span> {p['btts']:.0%}</span>"
-            f"<span><span class=dim>Corners</span> {m['corners']:.1f}</span>"
-            f"<span><span class=dim>Yellow cards</span> {m['yellows']:.1f}</span></p>"
-            f"<p><small>{source}</small></p>{lineups(m)}{averages(m)}</div></details>")
+            f"<div class=open><p class=facts>{facts}</p>"
+            f"<p><small>{source}</small></p>{lineups(m, lang)}{averages(m, lang)}</div></details>")
 
 
 def chance(value):
     return "–" if not value else "&lt;1%" if value < 0.01 else f"{value:.0%}"
 
 
-def table(league, data, warning="", built=None, lang="en"):
+def table(league, data, warning=(), built=None, lang="en"):
     """Standings and, when known, the chances of the title, the top four and relegation."""
     chances, rows = data["chances"], data["table"]
     eighteen = len(rows) == 18
-    columns = [("title", "Title"), ("top4", "Top 4"), *([("playoff", "Play-off")] if eighteen else []), ("down", "Down")]
-    head = ("<th>#</th><th class=left>Team</th><th class=wide>Played</th><th class=wide>Goal diff.</th><th>Points</th>")
+    columns = [("title", "scudetto" if league is SERIE_A else "title"), ("top4", "top4"),
+               *([("playoff", "playoff")] if eighteen else []), ("down", "down")]
+    head = (f"<th>#</th><th class=left>{say(lang, 'team')}</th><th class=wide>{say(lang, 'played')}</th>"
+            f"<th class=wide>{say(lang, 'goal_diff')}</th><th>{say(lang, 'points')}</th>")
     if chances:
-        head += "<th>Exp. pts</th>" + "".join(f"<th>{label}</th>" for _, label in columns)
+        head += f"<th>{say(lang, 'expected_points')}</th>" + "".join(f"<th>{say(lang, x)}</th>" for _, x in columns)
     body = ""
     for place, row in enumerate(rows, 1):
         cells = (f"<td>{place}</td><td class=left>{escape(row['team'])}</td><td class=wide>{row['played']}</td>"
@@ -228,55 +237,57 @@ def table(league, data, warning="", built=None, lang="en"):
             cells += f"<td>{chances[row['team']]['points']:.0f}</td>" + "".join(
                 f"<td>{chance(mine[key])}</td>" for key, _ in columns)
         body += f"<tr>{cells}</tr>"
-    note = "" if chances else (f"<p>No season forecast yet: {escape(', '.join(data['unknown']))} "
-                               f"cannot be matched to a result until it has played.</p>")
-    updated = data["updated"]
-    subtitle = (f"<span class=dim>Results to {updated.day} {updated:%B}."
-                f"{' Chances from 10,000 simulated seasons.' if chances else ''}</span>")
-    content = (f"{note}<table class=standings><tr>{head}</tr>{body}</table><p><small>Teams level on points are split "
-               f"by goal difference and goals, not head-to-head. Points deductions are not counted.</small></p>")
-    return shell(league, "Table", (subtitle, content), warning, built, "table", lang)
+    note = "" if chances else f"<p>{say(lang, 'no_forecast', teams=escape(', '.join(data['unknown'])))}</p>"
+    subtitle = (f"<span class=dim>{say(lang, 'results_to', date=texts.date(lang, data['updated']))}"
+                f"{' ' + say(lang, 'simulated') if chances else ''}</span>")
+    content = (f"{note}<table class=standings><tr>{head}</tr>{body}</table>"
+               f"<p><small>{say(lang, 'table_note')}</small></p>")
+    return shell(league, say(lang, "tab_table"), (subtitle, content), warning, built, "table", lang)
 
 
-def record(league, rows, rates, warning="", built=None, lang="en"):
+def record(league, rows, rates, warning=(), built=None, lang="en"):
     """How the forecasts saved before kick-off turned out."""
-    subtitle = f"<span class=dim>Finished matches with a forecast saved before kick-off: {len(rows)}.</span>"
-    content = "<p>The first results arrive after the next round.</p>"
+    subtitle = f"<span class=dim>{say(lang, 'record_subtitle', n=len(rows))}</span>"
+    content = f"<p>{say(lang, 'record_empty')}</p>"
     if rows:
         content = ""
         if rates["matches"]:
-            lines = "".join(f"<tr><td class=left>{label}</td><td>{rates[key][0]:.0%}</td><td>{rates[key][1]:.3f}</td></tr>"
-                            for key, label in (("page", "This page"), ("model", "My model"), ("bookmakers", "Bookmakers")))
-            content = (f"<table class=standings><tr><th class=left>{rates['matches']} matches with odds</th>"
-                       f"<th>Correct</th><th>Log loss</th></tr>{lines}</table>"
-                       f"<p><small>Lower log loss is better. Where odds exist this page shows the bookmakers' figures, "
-                       f"so those two lines match.</small></p>")
+            lines = "".join(
+                f"<tr><td class=left>{say(lang, name)}</td><td>{rates[key][0]:.0%}</td>"
+                f"<td>{texts.number(lang, rates[key][1], 3)}</td></tr>"
+                for key, name in (("page", "this_page"), ("model", "my_model"), ("bookmakers", "bookmakers")))
+            content = (f"<table class=standings><tr><th class=left>{say(lang, 'with_odds', n=rates['matches'])}</th>"
+                       f"<th>{say(lang, 'correct')}</th><th>{say(lang, 'log_loss')}</th></tr>{lines}</table>"
+                       f"<p><small>{say(lang, 'record_note')}</small></p>")
         if rates["matches"] < 50:
-            content += "<p>Too early to judge: fewer than 50 matches with odds.</p>"
+            content += f"<p>{say(lang, 'too_early')}</p>"
         body = ""
         for r in rows:
             pick = max(range(3), key=r["shown"].__getitem__)
-            verdict = "right" if pick == r["actual"] else "wrong"
-            body += (f"<tr><td class=left>{r['date'].day} {r['date']:%b}</td>"
+            verdict = say(lang, "right" if pick == r["actual"] else "wrong")
+            body += (f"<tr><td class=left>{texts.short_date(lang, r['date'])}</td>"
                      f"<td class=left>{escape(r['home'])} – {escape(r['away'])}</td><td>{r['score']}</td>"
                      f"<td>{'1X2'[pick]} ({r['shown'][pick]:.0%})</td><td>{verdict}</td></tr>")
-        content += (f"<table class=standings><tr><th class=left>Date</th><th class=left>Match</th><th>Score</th>"
-                    f"<th>Predicted</th><th>Outcome</th></tr>{body}</table>")
-    return shell(league, "Track record", (subtitle, content), warning, built, "record", lang)
+        heads = (f"<th class=left>{say(lang, 'date')}</th><th class=left>{say(lang, 'match')}</th>"
+                 + "".join(f"<th>{say(lang, x)}</th>" for x in ("score", "predicted_column", "outcome")))
+        content += f"<table class=standings><tr>{heads}</tr>{body}</table>"
+    return shell(league, say(lang, "tab_record"), (subtitle, content), warning, built, "record", lang)
 
 
-def page(league, matches, updated, warning="", built=None, lang="en"):
-    title = "No upcoming matches"
+def page(league, matches, updated, warning=(), built=None, lang="en"):
+    title = say(lang, "no_upcoming")
     if matches:  # a rearranged match may sit among them: name the round most of them belong to
-        title = Counter(m["round"] for m in matches).most_common(1)[0][0].replace("Matchday", "Round")
+        title = Counter(m["round"] for m in matches).most_common(1)[0][0]
+        if title.startswith("Matchday "):
+            title = say(lang, "round_n", n=title.removeprefix("Matchday "))
     body, day = "", None
-    labels = ("<div class='row labels'><span></span><span></span><span>1</span><span>X</span><span>2</span>"
-              "<span>Over 2.5</span><span>Both</span></div>")
+    labels = (f"<div class='row labels'><span></span><span></span><span>1</span><span>X</span><span>2</span>"
+              f"<span>{say(lang, 'over25')}</span><span>{say(lang, 'both')}</span></div>")
     for m in matches:
         if m["date"] != day:
             day = m["date"]
-            body += f"<h2>{day:%A} {day.day} {day:%B}</h2>{labels}"
-        body += match(m)
-    subtitle = (f"<span class=dim>Percentages. Results to {updated.day} {updated:%B}. "
-                f"Open a match for lineups and players.</span>")
+            heading = texts.day(lang, day)
+            body += f"<h2>{heading[0].upper()}{heading[1:]}</h2>{labels}"
+        body += match(m, lang)
+    subtitle = f"<span class=dim>{say(lang, 'round_subtitle', date=texts.date(lang, updated))}</span>"
     return shell(league, title, (subtitle, body), warning, built, "round", lang)
