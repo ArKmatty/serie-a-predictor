@@ -578,13 +578,19 @@ def score_log(results_by_slug):
     return "\n\n".join(blocks) or "No finished match with a saved forecast and odds yet."
 
 
-def render(league, today, warning=""):
+def draw(league, tab, today, warning="", built=None, lang="en"):
+    """One page, for the local server and the public site. Raises on a data problem."""
+    if tab == "table":
+        return page.table(league, season_table(league, today), warning, built, lang)
+    matches, updated, note = predictions(league, today)
+    return page.page(league, matches, updated, " ".join(filter(None, (warning, note))), built, lang)
+
+
+def render(league, tab, lang, today, warning=""):
     try:
-        matches, updated, note = predictions(league, today)
-        warning = " ".join(filter(None, (warning, note)))
-        return page.page(league, matches, updated, warning)
+        return draw(league, tab, today, warning, lang=lang)
     except Exception as e:  # show any data problem on the page
-        return page.error(league, repr(e), warning)
+        return page.error(league, repr(e), warning, tab=tab, lang=lang)
 
 
 def download(url, path, check):
@@ -656,30 +662,32 @@ def summary(warnings):
 
 
 def build_site(warnings):
-    """Write the public pages. A league that fails keeps its last good page. Returns the failed titles."""
+    """Write the public pages. A page that fails keeps its last good copy. Returns the failed leagues' titles."""
     pages = DATA / "pages"
     pages.mkdir(parents=True, exist_ok=True)
-    failed = []
-    for league in leagues.LEAGUES:
-        kept, warning = pages / f"{league.slug}.html", warnings.get(league.slug, "")
+    failed, broken = [], 0
+    for league, tab, lang in HOMES.values():
+        name = "-".join([league.slug, *([lang] if lang != "en" else []), *([tab] if tab != "round" else [])])
+        kept, warning = pages / f"{name}.html", warnings.get(league.slug, "")
         try:
-            matches, updated, note = predictions(league, date.today())
-            warning = " ".join(filter(None, (warning, note)))
-            text = page.page(league, matches, updated, warning, datetime.now())
+            text = draw(league, tab, date.today(), warning, datetime.now(), lang)
             kept.write_text(text, encoding="utf-8")
         except Exception as e:
-            failed.append(league.title)
+            broken += 1
+            if league.title not in failed:
+                failed.append(league.title)
             text = (kept.read_text(encoding="utf-8") if kept.exists()
-                    else page.error(league, repr(e), warning, datetime.now()))
-        folder = league.folder(SITE)
+                    else page.error(league, repr(e), warning, datetime.now(), tab, lang))
+        folder = SITE / page.address(league, tab, lang)
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "index.html").write_text(text, encoding="utf-8")
-    if len(failed) == len(leagues.LEAGUES):
-        raise RuntimeError("every league failed, so the pages online stay")
+    if broken == len(HOMES):
+        raise RuntimeError("every page failed, so the pages online stay")
     return failed
 
 
-HOMES = {"/" if x is SERIE_A else f"/{x.slug}/": x for x in leagues.LEAGUES}
+# path -> (league, tab, language)
+HOMES = {"/" + page.address(league, tab): (league, tab, "en") for league in leagues.LEAGUES for tab in page.TABS}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -691,10 +699,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        league = HOMES.get(self.path)
-        if not league:
+        if self.path not in HOMES:
             return self.redirect(301, self.path + "/") if self.path + "/" in HOMES else self.send_error(404)
-        body = render(league, date.today(), Handler.warnings.get(league.slug, "")).encode()
+        league, tab, lang = HOMES[self.path]
+        body = render(league, tab, lang, date.today(), Handler.warnings.get(league.slug, "")).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -848,38 +856,50 @@ def check_cut_download():
 def check_site():
     """A league that fails keeps its last good page; only all of them failing stops the publish."""
     global DATA, SITE, predictions
-    real = DATA, SITE, predictions
-    broken = set()
+    global season_table
+    real = DATA, SITE, predictions, season_table
+    broken, broken_table = set(), set()
 
     def stub(league, today):
         if league.slug in broken:
             raise KeyError("New Town FC")
         return [], today, {}
 
-    def built(slug):
-        return (leagues.find(slug).folder(SITE) / "index.html").read_text(encoding="utf-8")
+    def table_stub(league, today):
+        if league.slug in broken_table:
+            raise KeyError("New Town FC")
+        return {"table": [], "chances": None, "unknown": [], "updated": today}
+
+    def built(slug, tab="round"):
+        return (SITE / page.address(leagues.find(slug), tab) / "index.html").read_text(encoding="utf-8")
 
     with tempfile.TemporaryDirectory() as folder:
         try:
-            DATA, SITE, predictions = Path(folder) / "data", Path(folder) / "site", stub
+            DATA, SITE, predictions, season_table = Path(folder) / "data", Path(folder) / "site", stub, table_stub
             DATA.mkdir()
             assert build_site({}) == [] and all(built(x.slug) for x in leagues.LEAGUES)
             good = built("la-liga")
             broken = {"la-liga"}
             assert build_site({"serie-a": "A warning."}) == ["La Liga"]
             assert built("la-liga") == good and "A warning." in built("serie-a")
+            # a broken Table tab keeps its old copy and does not hold back the Round tab
+            broken, broken_table = set(), {"la-liga"}
+            old_table = built("la-liga", "table")
+            assert build_site({"la-liga": "Fresh."}) == ["La Liga"]
+            assert built("la-liga", "table") == old_table and "Fresh." in built("la-liga")
+            broken = {"la-liga"}
             (DATA / "pages" / "la-liga.html").unlink()
             build_site({})
             error = built("la-liga")
             assert "New Town FC" in error and "href='../bundesliga/'" in error and "Refresh data" not in error
-            broken = {x.slug for x in leagues.LEAGUES}
+            broken = broken_table = {x.slug for x in leagues.LEAGUES}
             try:
                 build_site({})
                 raise AssertionError("published with every league failing")
             except RuntimeError:
                 pass
         finally:
-            DATA, SITE, predictions = real
+            DATA, SITE, predictions, season_table = real
 
 
 def check_new_season():
@@ -954,6 +974,23 @@ def check_season_table():
             assert any(r["team"] == "Nuova Squadra" and r["points"] == 0 for r in data["table"])
         finally:
             DATA, simulate, players.KEY_FILE = real
+
+
+def check_table_page():
+    def data(size, chances=True):
+        names = ["Inter", "Roma"] + [f"Team{n}" for n in range(size - 2)]
+        table = standings(names, [("Inter", "Roma", 2, 0)])
+        places = {t: [0] * size for t in names}
+        places["Inter"][0], places["Inter"][5] = 0.61, 0.39
+        places["Roma"][0], places["Roma"][5] = 0.004, 0.996
+        return {"table": table, "unknown": [] if chances else ["Nuova <b>"], "updated": date(2026, 9, 1),
+                "chances": {t: {"places": p, "points": 50.0} for t, p in places.items()} if chances else None}
+
+    shown = page.table(SERIE_A, data(20))
+    assert "Inter" in shown and "61%" in shown and "&lt;1%" in shown and ">–<" in shown and "Play-off" not in shown
+    assert "Play-off" in page.table(leagues.find("bundesliga"), data(18))
+    without = page.table(SERIE_A, data(20, chances=False))
+    assert "Inter" in without and "Nuova &lt;b&gt;" in without and "61%" not in without
 
 
 def self_test():
@@ -1129,6 +1166,11 @@ def self_test():
            "averages": (None, None), "squads": None, "odds": None}
     assert "Figures from early bookmaker odds, which can still move." in page.match({**one, "odds_source": "early"})
     assert "Figures from bookmaker odds (average)." in page.match({**one, "odds_source": "average"})
+
+    assert page.address(leagues.SERIE_A) == "" and page.address(england, "table", "it") == "it/premier-league/table/"
+    assert page.link("", "") == "./" and page.link("premier-league/table/", "") == "../../"
+    assert page.link("premier-league/table/", "la-liga/table/") == "../../la-liga/table/"
+    check_table_page()
 
     # before any history is downloaded, lineups still show, without figures
     bare = squad_table(players.Model([], today), {"status": "predicted", "referee": None, "referee_name": None, "out": {},

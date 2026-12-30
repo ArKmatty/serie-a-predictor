@@ -3,6 +3,11 @@ from collections import Counter
 from html import escape
 
 from leagues import LEAGUES, SERIE_A
+from season import zones
+
+TABS = ("round", "table")
+FOLDERS = {"round": "", "table": "table/"}
+TAB_NAMES = {"round": "Round", "table": "Table"}
 
 STYLE = """
 :root{color-scheme:light dark;font-family:system-ui,sans-serif;line-height:1.45;
@@ -31,6 +36,8 @@ table{width:100%;border-collapse:collapse}
 td,th{padding:.2rem .3rem;text-align:right}
 th{font-weight:600}
 .left{text-align:left}
+.tabs{border-bottom:1px solid var(--line);padding-bottom:.4rem}
+.standings{font-size:.9rem}.standings td{border-top:1px solid var(--line);padding-block:.4rem}
 .pitch{--chalk:light-dark(#2f6b3a59,#ffffff2e);background:light-dark(#e3f0df,#15291a);border:2px solid var(--chalk);border-radius:.4rem;overflow:hidden}
 .half{position:relative;display:flex;flex-direction:column;gap:.7rem;padding:.6rem .3rem 1rem}
 .half.away{border-top:2px solid var(--chalk);padding:1rem .3rem .6rem}
@@ -58,6 +65,7 @@ details details>summary{cursor:pointer;padding:.3rem 0}
   .row{grid-template-columns:2.6rem minmax(0,1fr) repeat(3,2.3rem)}
   .row>span:nth-child(n+6){display:none}
   .open{padding:.6rem .4rem}td,th{padding:.2rem .15rem}
+  .wide{display:none}.standings{font-size:.8rem}
   .half{padding-inline:0}.name{font-size:.7rem}.figures{font-size:.68rem}.team{max-width:22%}.team b{display:block}}
 """
 
@@ -65,17 +73,33 @@ details details>summary{cursor:pointer;padding:.3rem 0}
 REFRESH = "<form method=post action=refresh><button>Refresh data</button></form>"  # relative: stays on the league
 
 
-def nav(league):
-    """Links to every league, relative so they work locally and on the public site."""
-    root = "" if league is SERIE_A else "../"
-    links = ""
-    for other in LEAGUES:
-        href = (root or "./") if other is SERIE_A else f"{root}{other.slug}/"
-        links += f"<a href='{href}'{' aria-current=page' if other is league else ''}>{escape(other.title)}</a>"
-    return f"<nav aria-label=Leagues>{links}</nav>"
+def address(league, tab="round", lang="en"):
+    """A page's folder from the site root, such as it/premier-league/table/."""
+    return ("it/" if lang == "it" else "") + ("" if league is SERIE_A else f"{league.slug}/") + FOLDERS[tab]
 
 
-def shell(league, title, body, warning="", built=None):
+def link(here, there):
+    """Relative link between two addresses, so it works locally and on the public site."""
+    a, b = here.split("/")[:-1], there.split("/")[:-1]
+    same = 0
+    while same < min(len(a), len(b)) and a[same] == b[same]:
+        same += 1
+    return "../" * (len(a) - same) + "".join(f"{part}/" for part in b[same:]) or "./"
+
+
+def nav(league, tab="round", lang="en"):
+    """Links to every league on the same tab, then to this league's tabs."""
+    here = address(league, tab, lang)
+
+    def anchor(there, label, current):
+        return f"<a href='{link(here, there)}'{' aria-current=page' if current else ''}>{escape(label)}</a>"
+
+    others = "".join(anchor(address(x, tab, lang), x.title, x is league) for x in LEAGUES)
+    tabs = "".join(anchor(address(league, t, lang), TAB_NAMES[t], t == tab) for t in TABS)
+    return f"<nav aria-label=Leagues>{others}</nav><nav class=tabs aria-label=Sections>{tabs}</nav>"
+
+
+def shell(league, title, body, warning="", built=None, tab="round", lang="en"):
     """`built` = when the public copy was made; it has no refresh button and asks search engines to stay out."""
     footer = (f"<p><small>Updated {built.day} {built:%B, %H:%M} (Italian time). Estimates for personal interest, not "
               f"betting advice. Data: football-data.co.uk, openfootball, BSD.</small></p>") if built else ""
@@ -83,12 +107,12 @@ def shell(league, title, body, warning="", built=None):
     return (f"<!doctype html><html lang=en><meta charset=utf-8>"
             f"<meta name=viewport content='width=device-width,initial-scale=1'>"
             f"{'<meta name=robots content=noindex>' if built else ''}<title>{escape(league.title)} predictor</title>"
-            f"<style>{STYLE}</style>{nav(league)}<header><div><h1>{escape(title)}</h1>{body[0]}</div>"
+            f"<style>{STYLE}</style>{nav(league, tab, lang)}<header><div><h1>{escape(title)}</h1>{body[0]}</div>"
             f"{'' if built else REFRESH}</header>{note}{body[1]}{footer}")
 
 
-def error(league, message, warning="", built=None):
-    return shell(league, "Cannot show predictions", ("", f"<p>{escape(message)}</p>"), warning, built)
+def error(league, message, warning="", built=None, tab="round", lang="en"):
+    return shell(league, "Cannot show predictions", ("", f"<p>{escape(message)}</p>"), warning, built, tab, lang)
 
 
 def percent(value):
@@ -183,7 +207,38 @@ def match(m):
             f"<p><small>{source}</small></p>{lineups(m)}{averages(m)}</div></details>")
 
 
-def page(league, matches, updated, warning="", built=None):
+def chance(value):
+    return "–" if not value else "&lt;1%" if value < 0.01 else f"{value:.0%}"
+
+
+def table(league, data, warning="", built=None, lang="en"):
+    """Standings and, when known, the chances of the title, the top four and relegation."""
+    chances, rows = data["chances"], data["table"]
+    eighteen = len(rows) == 18
+    columns = [("title", "Title"), ("top4", "Top 4"), *([("playoff", "Play-off")] if eighteen else []), ("down", "Down")]
+    head = ("<th>#</th><th class=left>Team</th><th class=wide>Played</th><th class=wide>Goal diff.</th><th>Points</th>")
+    if chances:
+        head += "<th>Exp. pts</th>" + "".join(f"<th>{label}</th>" for _, label in columns)
+    body = ""
+    for place, row in enumerate(rows, 1):
+        cells = (f"<td>{place}</td><td class=left>{escape(row['team'])}</td><td class=wide>{row['played']}</td>"
+                 f"<td class=wide>{row['gd']:+d}</td><td><b>{row['points']}</b></td>")
+        if chances:
+            mine = zones(chances[row["team"]]["places"])
+            cells += f"<td>{chances[row['team']]['points']:.0f}</td>" + "".join(
+                f"<td>{chance(mine[key])}</td>" for key, _ in columns)
+        body += f"<tr>{cells}</tr>"
+    note = "" if chances else (f"<p>No season forecast yet: {escape(', '.join(data['unknown']))} "
+                               f"cannot be matched to a result until it has played.</p>")
+    updated = data["updated"]
+    subtitle = (f"<span class=dim>Results to {updated.day} {updated:%B}."
+                f"{' Chances from 10,000 simulated seasons.' if chances else ''}</span>")
+    content = (f"{note}<table class=standings><tr>{head}</tr>{body}</table><p><small>Teams level on points are split "
+               f"by goal difference and goals, not head-to-head. Points deductions are not counted.</small></p>")
+    return shell(league, "Table", (subtitle, content), warning, built, "table", lang)
+
+
+def page(league, matches, updated, warning="", built=None, lang="en"):
     title = "No upcoming matches"
     if matches:  # a rearranged match may sit among them: name the round most of them belong to
         title = Counter(m["round"] for m in matches).most_common(1)[0][0].replace("Matchday", "Round")
@@ -197,4 +252,4 @@ def page(league, matches, updated, warning="", built=None):
         body += match(m)
     subtitle = (f"<span class=dim>Percentages. Results to {updated.day} {updated:%B}. "
                 f"Open a match for lineups and players.</span>")
-    return shell(league, title, (subtitle, body), warning, built)
+    return shell(league, title, (subtitle, body), warning, built, "round", lang)
