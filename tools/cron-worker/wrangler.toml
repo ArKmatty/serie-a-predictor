@@ -1,0 +1,11 @@
+name = "serie-a-cron"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false  # no public address: it only runs on its timer
+
+[triggers]
+# UTC, same times as .github/workflows/page.yml
+crons = ["17 5 * * *", "17,47 10-20 * * *"]
+
+[observability]
+enabled = true
